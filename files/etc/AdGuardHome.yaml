@@ -1,7 +1,7 @@
 # AdGuard Home 烘焙配置（全新刷机 / 恢复出厂时由 AGH 读取）
 #
-# 在 DNS 链路里的角色：总管家 —— 广告过滤 + 缓存 + 把查询转给 mosdns。
-#   dnsmasq:53 → AdGuard Home:5335 → mosdns:5353 → 国内外分流
+# 在 DNS 链路里的角色：总管家 —— 广告过滤 + 缓存 + 把查询转给 dnsmasq。
+#   方案 B: AdGuard Home:53 → dnsmasq:1053 → chinadns-ng:15353 → 国内外分流
 #
 # ★ 本文件的结构必须与 AGH「自己写出来的」配置完全同构 ★
 #   AGH 只在「文件 schema_version 落后」时才做迁移改写；改写产物一旦有结构
@@ -26,11 +26,11 @@
 #   在 PC 上验即可（schema 只与版本有关、与架构无关）。
 #
 # 关键设计项（与商定一致）：
-#   - 上游 DNS：只一行 127.0.0.1:5353（mosdns），不做并行多上游
+#   - 上游 DNS：只一行 127.0.0.1:1053（dnsmasq），不做并行多上游
 #   - 请求方式：负载均衡（单上游时语义干净）
 #   - 速度限制：0（不限，避免误伤浏览器并发查询）
 #   - 禁用 IPv6 解析：开（家里无 IPv6）
-#   - 缓存：1MB（原 4MB。上下有 dnsmasq 8000 条、mosdns 4096 条兜底）——2026-09-25 省内存项
+#   - 缓存：1MB（原 4MB。下游 dnsmasq 有 8000 条缓存兜底）——2026-09-25 省内存项
 #   - 乐观缓存：开
 #   - querylog 6h（原 12h）/ statistics 24h —— 都往 tmpfs（内存盘）写，
 #     AGH 轮转是「旧文件改名成 .1、不删除」⇒ 稳态占用 ≈ 2×interval
@@ -81,8 +81,7 @@ dns:
   cache_optimistic: true
   cache_optimistic_answer_ttl: 30s
   cache_optimistic_max_age: 12h
-  # 1MB（原 4194304 = 4MB）。链路上下都有缓存兜底：
-  #   dnsmasq 8000 条(上) / mosdns 4096 条(下)
+  # 1MB（原 4194304 = 4MB）。下游 dnsmasq 有 8000 条缓存兜底：
   cache_size: 1048576
   cache_ttl_max: 0
   cache_ttl_min: 0
@@ -103,7 +102,7 @@ dns:
   ipset_file: ""
   local_ptr_upstreams: []
   max_goroutines: 300
-  port: 5335
+  port: 53
   private_networks: []
   ratelimit: 0
   ratelimit_subnet_len_ipv4: 24
@@ -114,7 +113,7 @@ dns:
   serve_plain_dns: true
   trusted_proxies: []
   upstream_dns:
-    - 127.0.0.1:5353
+    - 127.0.0.1:1053
   upstream_dns_file: ""
   upstream_mode: load_balance
   upstream_timeout: 10s

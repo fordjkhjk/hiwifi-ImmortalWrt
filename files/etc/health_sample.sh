@@ -1,9 +1,18 @@
 #!/bin/sh
 #
+# 【2026-12 迁移说明】本脚本已从 ssr+ 迁到 passwall，实际生效的改动有三处：
+#   ① 进程识别 PROXY_NAMES 固定为 xray（旧版从 /var/etc/ssrplus/bin/ 动态发现
+#      + EXCLUDE_NAMES 排除名单，那是 ssr+ 专属，passwall 无此行为）；
+#   ② 重启目标由 /etc/init.d/shadowsocksr 改为 /etc/init.d/passwall；
+#   ③ 判定阈值逻辑（单进程 50MB + 可用内存 30MB 双阈值、30 分钟冷却、
+#      低内存连续取证、cron 指纹监控）保持不变。
+#   下方正文里仍提到 ssr+ / v2ray / shadowsocksr 的段落是历史沿革记录，
+#   保留供排障参考；凡与上述三处冲突的地方，以代码实际取值为准。
+#
 # 健康采样 v1.07：每 5 分钟记录 负载 / 内存明细 / CPU 细分 / D状态进程数 / RSS 前 3
 #                 + Xray 资源占用 / DoH 隧道连接数 / br-lan 收发速率
 #                 + Shmem 与 /tmp 内存盘占用
-#                 + Xray 单进程内存超限时自动重启（带冷却期）
+#                 + Xray 单进程内存超限时自动重启 passwall（带冷却期）
 #                 + 可用内存持续过低时的专项取证（v1.06 新增，见第 4 节）
 #                 + cron 文件指纹监控（v1.07 新增，见第 5 节）
 #
@@ -164,19 +173,12 @@ DPROC=$(ps | awk 'NR>1 && $4 ~ /D/ {n++} END {print n+0}')
 #      内存单独触发的取证，把 /tmp 明细一并钉进现场。
 #      注意它只取证、不动作 —— 低内存的成因还没穷举完，贸然自动重启服务
 #      既可能掩盖真凶，也会误伤正在用网的人。
-EXCLUDE_NAMES="mosdns chinadns-ng dnsproxy dns2tcp dns2socks dns2socks-rust microsocks redsocks2 ipt2socks shadow-tls"
-PROXY_NAMES=""
-for n in $(ls /var/etc/ssrplus/bin/ 2>/dev/null); do
-    case " $EXCLUDE_NAMES " in
-        *" $n "*) continue ;;
-    esac
-    PROXY_NAMES="$PROXY_NAMES $n"
-done
-PROXY_NAMES=$(echo $PROXY_NAMES)          # 去掉首尾空白（否则拼接后会多出双空格）
-# 兜底：/var/etc/ssrplus 是运行时目录，ssr+ 没启用时为空 → 名字列表空 →
-# 匹配不到 → 不触发，行为安全（服务没跑本就无需重启）。这里再给个兜底名单，
-# 万一整个插件换了（那时这脚本本来也要重配），不至于立刻失效。
-[ -z "$PROXY_NAMES" ] && PROXY_NAMES="v2ray xray"
+# 2026-12 迁移 passwall 后固定为 xray：
+# passwall 的代理内核是 /tmp/etc/passwall/bin/xray（comm=xray），本机单进程。
+# 旧版从 /var/etc/ssrplus/bin/ 动态读内核名 + EXCLUDE_NAMES 排除 DNS 辅助进程，
+# 那是 ssr+ 专属（它会把 DNS 辅助进程也软链到该目录）；passwall 无此行为，
+# chinadns-ng 也不进候选集，故改为固定名单，不再需要排除名单。
+PROXY_NAMES="xray"
 
 # 它有 TCP / UDP 两个进程，所以阈值必须按「单个进程」判断：
 # 两个进程合计基线就 35MB 左右，按合计算离 50MB 太近，会频繁误触发。
@@ -279,7 +281,7 @@ if [ "$XRSS_MAX" -gt "$XRSS_LIMIT" ] 2>/dev/null && [ "$AV" -lt "$AVAIL_LIMIT" ]
         echo "   匹配到的进程名=[$PROXY_NAMES]（自动发现，非硬编码）"
     } >> "$ALERT"
     if [ $((NOWTS - LAST)) -gt "$RESTART_COOL" ]; then
-        echo "   冷却期已过（距上次 $((NOWTS - LAST))s），执行 shadowsocksr restart" >> "$ALERT"
+        echo "   冷却期已过（距上次 $((NOWTS - LAST))s），执行 passwall restart" >> "$ALERT"
         echo "---- 重启前 meminfo ----" >> "$ALERT"
         grep -E 'MemTotal|MemAvailable|MemFree|AnonPages|SUnreclaim' /proc/meminfo >> "$ALERT"
         echo "---- 重启前 RSS top10 ----" >> "$ALERT"
@@ -289,7 +291,7 @@ if [ "$XRSS_MAX" -gt "$XRSS_LIMIT" ] 2>/dev/null && [ "$AV" -lt "$AVAIL_LIMIT" ]
             [ -n "$r" ] && [ "$r" -gt 1000 ] && echo "$r $c $p"
         done | sort -rn | head -10 >> "$ALERT"
         echo "---- 重启前 DoH 隧道连接数：$DOHC  Xray fd：$XFD ----" >> "$ALERT"
-        /etc/init.d/shadowsocksr restart >> "$ALERT" 2>&1
+        /etc/init.d/passwall restart >> "$ALERT" 2>&1
         echo "   restart rc=$?" >> "$ALERT"
         date +%s > "$XR_TS"
     else
@@ -309,7 +311,7 @@ fi
 #   可用内存就会从 52MB 掉到 23MB（低于 25MB 危险线）。
 #
 # 与第 3 节 Xray 兜底的分工：
-#   第 3 节是「动作」——条件满足就重启 shadowsocksr，因为已实测确认
+#   第 3 节是「动作」——条件满足就重启 passwall，因为已实测确认
 #   「Xray 单进程冲到 70MB 必然抽干内存」，掐掉它能拦住崩溃链条。
 #   本节是「取证」——不自动做任何事。低内存的成因没有穷举完（tmpfs 只是
 #   已确认的其中一个），此时自动重启别的服务，既可能掩盖真凶，也会误伤

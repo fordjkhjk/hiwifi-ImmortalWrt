@@ -5,18 +5,20 @@
 # 位置: files/etc/uci-defaults/99-dns-setup
 # 执行时机: 首次启动（overlay 为空）时执行一次，exit 0 后自动删除。
 #
-# 作用: 固化「dnsmasq:53 → AdGuard Home:5335 → mosdns:5353」这条链：
-#   1. dnsmasq 转发到 AGH（127.0.0.1#5335），并关闭 resolvfile（noresolv）
-#      否则 dnsmasq 会读 /tmp/resolv.conf 的上游，绕过 AGH。
-#   2. 启用 AdGuard Home（官方包默认 enabled=0，需置 1）。
-#   （mosdns 无需处理：官方包 init 无开关，固件编译时已被统一 enable，
-#     开机即随正确配置启动。ssr+ 的 DNS 模式字段 pdnsd_enable 默认即 0 =
-#     使用本机 5335，也无需处理。）
+# 作用: 固化方案 B 的「AdGuard Home:53 → dnsmasq:1053 → chinadns-ng:15353」链：
+#   1. dnsmasq 改监听 1053（把 53 让给 AGH）。dnsmasq 的上游不在这里写——
+#      由 passwall 在 chinadns-ng 模式下自动注入 server=127.0.0.1#15353。
+#   2. 启用 AdGuard Home（官方包默认 enabled=0，需置 1）。AGH 的 yaml 由
+#      files/etc/AdGuardHome.yaml 烘焙：端口 53、上游 127.0.0.1:1053。
+#   3. 路由器本机 DNS 指向 127.0.0.1（走 AGH:53）。
+#
+# 注意：mosdns 已于 2026-12 方案 B 时移除（原 5353 一段由 chinadns-ng 取代），
+#       ssr+ 亦已迁移 passwall，二者的 DNS 字段都不再需要处理。
 
-# 1. dnsmasq：转发到 AdGuard Home，并停止读 /tmp/resolv.conf 的上游
+# 1. dnsmasq：让出 53，改监听 1053，关闭 resolvfile（noresolv）
 uci -q batch <<'EOF'
 delete dhcp.@dnsmasq[0].server
-add_list dhcp.@dnsmasq[0].server='127.0.0.1#5335'
+set dhcp.@dnsmasq[0].port='1053'
 set dhcp.@dnsmasq[0].noresolv='1'
 commit dhcp
 EOF
@@ -43,10 +45,9 @@ EOF
 /etc/init.d/AdGuardHome enable 2>/dev/null
 
 # 4. 路由器本机 DNS 指向本机链（2026-09-05 实机验证）。
-#    路由器自己的进程（ssr+ 网页谷歌检查 /usr/bin/ssr-check、opkg 等）
-#    默认用上游/ISP DNS，被污染后拿到假 IP → 谷歌检查永远误报「连接错误」。
-#    改问 127.0.0.1 即与客户端走同一条 dnsmasq→AGH→mosdns 链。
-#    只影响路由器本机工具，不影响电脑手机（它们直接问 dnsmasq:53）。
+#    路由器自己的进程（opkg 等）默认用上游/ISP DNS，被污染后拿到假 IP。
+#    改问 127.0.0.1 即与客户端走同一条 AGH→dnsmasq→chinadns-ng 链。
+#    只影响路由器本机工具，不影响电脑手机（它们直接问 AGH:53）。
 uci set network.lan.dns='127.0.0.1'
 uci commit network
 

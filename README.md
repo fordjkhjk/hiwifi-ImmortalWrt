@@ -12,7 +12,7 @@
 >
 > **出问题了先看这份：** [bug分析.md](bug分析.md)  
 > 汇总了本机踩过的全部坑：DNS 自举死锁、国外 DNS 隧道不通、Xray 内存暴涨崩溃、
-> ssr+ 定时任务竞态等，每条都给了现象、根因、证据和当前状态，方便按图索骥。
+> 订阅定时重建、DNS 链路切换等，每条都给了现象、根因、证据和当前状态，方便按图索骥。
 
 
 
@@ -107,7 +107,7 @@ ubiconcat1  0x2240000  93.25MB ┘
 **这正是「分两次编译」方案的立论基础：**
 
 - `minimal` 档位 → 出 `factory.bin`（必须 ≤32MB），给 Breed 首刷
-- `full` 档位 → 只出 `sysupgrade.bin`（可超 32MB），系统内升级，装全协议 ssr+
+- `full` 档位 → 只出 `sysupgrade.bin`（可超 32MB），系统内升级，装 passwall + 全套组件
 
 `diy-part2.sh` 会在 full 档位自动把 `IMAGES += factory.bin` 从 HC5962 段落里摘掉，  
 避免它因 check-size 报错把整轮编译拖挂。
@@ -152,32 +152,29 @@ ubiconcat1  0x2240000  93.25MB ┘
 | ------------ | -------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | SMB          | `luci-app-ksmbd`                       | ImmortalWrt 官方 luci feed。ksmbd 是内核态 SMB3，约 300KB；samba4 约 8-10MB，为控体积选 ksmbd                         |
 | U盘自动挂载       | `automount`                            | ImmortalWrt 官方 `package/emortal/automount`，热插拔自动挂载并写 fstab                                           |
-| ssr+         | `luci-app-ssr-plus`                    | **ImmortalWrt 任何官方源都没有**，用上游 `fw876/helloworld`。feeds 里**刻意不写分支号**（跟随该仓库默认分支 dev）；2026-09-25 更正：此前写死 `;master`，而 master 自 2026-07-11 停更，导致 ssr+ 长期停在 190-3 从未升级                                                      |
+| passwall     | `luci-app-passwall`                    | **官方 ImmortalWrt luci feed**（`openwrt-25.12` 分支）。2026-12 从 ssr+ 迁移而来，DNS 分流走 ChinaDNS-NG，无需 helloworld 源                                                                    |
 | AdGuard Home | `adguardhome` + `luci-app-adguardhome` | 核心在官方 packages 源；**LuCI 界面在 23.05 的官方 luci feed 里没有**（本项目统一用社区版，不依赖官方 feed 是否有）。⚠ 2026-09-25 复查：**25.12 的 luci feed 已经有了官方版** `luci-app-adguardhome`（maintainer George Sapkin，`LUCI_EXTRA_DEPENDS:=adguardhome (>=0.107.73-r3)`），与社区版**同名**。按 OpenWrt 的包扫描顺序（`package/feeds/*` 在 `package/<本地目录>` 之前），**本地 clone 的社区版覆盖官方版**，行为与 23.05 一致、无需改动 —— 这里只是把事实记清楚。社区版 `rufengsuixing/luci-app-adguardhome` 仓库是 package 目录布局（Makefile 在根目录），**不能当 feed 用**（feed 扫描只认子目录，会被静默忽略），由 `diy-part1.sh` 直接 clone 进 `package/` |
 | ZeroTier     | `zerotier` + `luci-app-zerotier`       | **纯官方 packages / luci 源，不需要任何第三方源**。本体约 500KB，依赖 `kmod-tun`（TUN/TAP 虚拟网卡）                            |
 | vlmcsd (KMS) | `vlmcsd` + `luci-app-vlmcsd`           | **纯官方 packages / luci 源**。本体仅 23KB，用于局域网内 Windows / Office 的 KMS 激活                                  |
 | Wake-on-LAN | `luci-app-wol` + `etherwake`           | **纯官方 luci / packages 源**（2026-09-15 烘焙；实机此前已 opkg 手动装过同两款，烘焙后 sysupgrade 升级不再丢失）。etherwake 发魔术包唤醒局域网内支持 WoL 的设备，本体约 10KB，无后台服务 |
-| mosdns       | `mosdns`                              | **纯官方 packages 源**（`net/mosdns`，v5.3.3，Go 程序）。AGH 的下游分流器。注意 v5.3.3 不支持 geosite.dat 二进制，国内域名名单改用纯文本列表 `files/etc/mosdns/cn.txt` 走 `domain_set` 加载，见「十二·五」章 |
 
 ### 5. 插件的默认运行状态
 
-full 档位里的功能组件分两类：**DNS 链（AGH + mosdns）默认运行**，**其余（ssr+ / ZeroTier / KMS）默认不运行**。这样 DNS 广告过滤 + 分流一刷机就生效，而代理、组网、KMS 这类需要你手动配置的服务保持关闭、不抢资源。
+full 档位里的功能组件分两类：**DNS 链（AGH + dnsmasq + chinadns-ng）默认运行**，**其余（passwall / ZeroTier / KMS）默认不运行**。这样 DNS 广告过滤 + 分流一刷机就生效，而代理、组网、KMS 这类需要你手动配置的服务保持关闭、不抢资源。
 
 | 组件 | 前端入口 | 默认状态 | 说明 |
 |---|---|---|---|
-| AdGuard Home | 服务 → AdGuard Home | **运行** | 烘焙配置（`/etc/AdGuardHome.yaml`，大写）+ 首启置 `AdGuardHome.AdGuardHome.enabled=1`，刷机即起，监听 5335，首次进 `:3000` 界面设账号密码即可 |
-| mosdns | **无 web 前端**（后台组件） | **运行** | 官方包 init 无开关，编译时统一 enable，随 `files/etc/mosdns/config.yaml` 起在 5353 |
-| ssr+ | 服务 → ShadowSocksR Plus+ | 未启动 | 装好即带，但节点、模式都要你配置后才真正生效（DNS 模式默认 0 = 本机 5335） |
+| AdGuard Home | 服务 → AdGuard Home | **运行** | 烘焙配置（`/etc/AdGuardHome.yaml`，大写）+ 首启置 `AdGuardHome.AdGuardHome.enabled=1`，刷机即起，监听 **53**（方案 B 顶前台），首次进 `:3000` 界面设账号密码即可 |
+| passwall | 服务 → PassWall | 未启动 | 装好即带，但节点、模式都要你配置后才生效；DNS 分流用 ChinaDNS-NG（由 passwall 管理，无独立前端） |
 | ZeroTier | VPN → ZeroTier | 未启用 | uci `zerotier.global.enabled=0`，填 Network ID 并勾启用才连 |
 | vlmcsd (KMS) | 服务 → vlmcsd | 未启用 | uci `vlmcsd.config.enabled=0`，勾启用才监听 1688 |
 | Wake-on-LAN | 网络 → Wake-on-LAN | **无服务进程**（随用随点） | etherwake 按需发魔术包，没有常驻进程，无需开关；在界面填目标网卡 MAC 点「唤醒」即可 |
 
 > **默认运行怎么实现的**：AGH 走 `files/etc/uci-defaults/99-dns-setup` 首启脚本
 > 把 `AdGuardHome.AdGuardHome.enabled` 置 1（官方包 init 本来默认 0；注意 uci
-> 段名和 init 脚本名都是**大写 AdGuardHome**，小写版它们不读）；mosdns 官方包 init
-> 没有开关，固件编译时所有 `/etc/init.d/*` 会被统一 enable，所以刷机即起、读烘焙好的
-> config.yaml。dnsmasq 也由同一脚本改成转发 `127.0.0.1#5335`（并 noresolv），整条
-> `dnsmasq:53 → AGH:5335 → mosdns:5353` 链首启自动就位，无需手动做任何事。
+> 段名和 init 脚本名都是**大写 AdGuardHome**，小写版它们不读）。首启脚本把 dnsmasq
+> 改监听 `1053`，AGH 烘焙在 `53`、上游指 `1053`，passwall 再把 dnsmasq 上游注入为
+> `127.0.0.1#15353`（chinadns-ng）。整条方案 B 链首启自动就位，无需手动做任何事。
 >
 > 其余三个「不默认运行」是**官方包自带默认值就是 `enabled='0'`**（zerotier 读
 > `zerotier.global.enabled`、vlmcsd 读 `vlmcsd.config.enabled`），无需额外脚本去关。
@@ -190,7 +187,7 @@ full 档位里的功能组件分两类：**DNS 链（AGH + mosdns）默认运行
 | ----- | ----------------------------------- | ---------------------------- |
 | 上游跟进  | 紧跟 OpenWrt，23.05 / 24.10 / 25.12 齐全 | 长期基于 18.06 深度魔改，内核与工具链偏旧     |
 | 代码规范  | 团队维护，有 PR 审核流程                      | 个人项目，改动随性，部分补丁不合上游规范         |
-| 插件完整度 | 官方源干净，ssr+ / ADG 需外挂源               | **ssr+、passwall 等直接内置**，开箱即用 |
+| 插件完整度 | 官方源干净，ADG 需外挂源                      | **passwall、ADG 等直接内置**，开箱即用 |
 | 编译容错率 | 要自己配 feeds，容易踩坑                     | 一条龙，一次成功的概率更高                |
 | 长期维护  | 活跃，出新版本能跟着升                         | 迭代慢，将来想升内核会卡住                |
 | 行为可预期 | 贴近上游，出问题好排查                         | 内置大量非上游补丁，行为可能偏离预期           |
@@ -198,7 +195,7 @@ full 档位里的功能组件分两类：**DNS 链（AGH + mosdns）默认运行
 **推荐 ImmortalWrt 的理由：**
 
 1. **上次踩的坑不是 LEDE 不行，而是被模板偷偷换成了 LEDE 而你不知情**——这是知情权问题，不是 LEDE 本身有问题。现在源码显式写在 workflow 里，这个坑已经不存在了。
-2. **ssr+ 用的是上游 `fw876/helloworld`，比 LEDE 内置的版本更新**。你要"协议尽量全"，走上游源反而更有优势。
+2. **passwall 在官方 luci feed 里，版本跟随 openwrt-25.12**。协议由 Xray 原生承载，覆盖主流机场节点。
 3. **未来升级成本**。路由器刷好后通常长期不动，一两年后想升级时，ImmortalWrt 有活跃上游兜着；LEDE 大概率还停在那套老工具链上。
 4. 25.12 的内核是 6.12（23.05 是 5.15），比 LEDE 的 5.4/5.10 新，MT7621 的无线驱动（mt76）也更完善。
 
@@ -211,19 +208,17 @@ full 档位里的功能组件分两类：**DNS 链（AGH + mosdns）默认运行
 ```
 .github/workflows/openwrt-builder.yml   # 构建流程，档位可选 minimal / full / both；含季度定时
 .github/workflows/keepalive.yml          # 每月自动提交一次，防止定时任务被 60 天规则禁用
-feeds.conf.default                      # 4 个官方源 + helloworld（AGH 界面不走 feed，见 diy-part1.sh）
+feeds.conf.default                      # 4 个官方源（AGH 界面不走 feed，见 diy-part1.sh）
 configs/config-minimal.config           # 档位 A：精简版 ~11MB，Breed 首刷（出 factory+sysupgrade）
 configs/config-full.config               # 档位 B：完整版 factory 31.5MB / sysupgrade 28.5MB（首编实测）
 diy-part1.sh                            # feeds 兜底校验
-diy-part2.sh                            # 默认 IP 兜底 + 权限修复 + ssr+ 两个补丁 + 关 ssr-rules 守护进程 + full 档位摘除 factory.bin
+diy-part2.sh                            # 默认 IP 兜底 + 权限修复 + full 档位摘除 factory.bin
 files/etc/uci-defaults/zz-hc5962-custom # IP/网关/DNS/关 DHCP/lan zone masq/LuCI 检查更新按钮
-files/etc/uci-defaults/99-dns-setup    # 首启固化 DNS 链：dnsmasq 转发 5335 + 启用 AGH（见第五、七、十二·五章）
-files/etc/AdGuardHome.yaml             # AGH 烘焙配置（端口 5335、上游 127.0.0.1:5353、1MB 缓存、查询日志 6h、schema 34 / AGH 0.107.78）
+files/etc/uci-defaults/99-dns-setup    # 首启固化方案 B DNS 链：dnsmasq 监听 1053 + 启用 AGH（见第七、十二·六章）
+files/etc/AdGuardHome.yaml             # AGH 烘焙配置（端口 53、上游 127.0.0.1:1053、1MB 缓存、查询日志 6h、schema 34 / AGH 0.107.78）
 files/etc/init.d/adguardhome            # 空壳覆盖官方 adguardhome 包的 init（见第十二·六章）
 files/etc/init.d/agh-filters            # 开机把黑名单目录 bind mount 到闪存（见第十二·六章）
 files/lib/upgrade/keep.d/agh-filters    # 声明 /etc/AdGuardHome-filters 随 sysupgrade 保留
-files/etc/mosdns/config.yaml           # mosdns v5.3.3 分流配置（监听 5353，国内外分流，见十二·五章）
-files/etc/mosdns/cn.txt                # 国内域名名单（约 11 万条，dnsmasq-china-list 转换）
 files/etc/config/ksmbd                  # ksmbd 共享配置（U 盘挂到 /mnt/sda1 即自动访客可读写共享；同时绑 LAN+ZeroTier）
 files/etc/hotplug.d/net/60-ksmbd-zerotier  # ZT 网卡出现时重启 ksmbd（补绑 zt 接口，解决开机时序）
 files/etc/hc5962-upgrade.conf           # 升级仓库配置（分享固件给别人时改 REPO 一行）
@@ -399,109 +394,42 @@ samba 同时监听 LAN 和 ZeroTier 虚拟网卡（`option interface 'lan zeroti
 
 ---
 
-## 七、AdGuard Home 与 dnsmasq 的端口冲突
+## 七、DNS 链路（方案 B：AGH 顶到最前面）
 
-固件里 dnsmasq 已占用 53 端口，AdGuard Home 默认也要 53，二者会打架。
+2026-12 起 DNS 链路改为「AGH 顶前台 + passwall 自带 chinadns-ng 分流」，旧的
+`dnsmasq:53 → AGH:5335 → mosdns:5353` 链已废弃（mosdns 移除、ssr+ 迁移 passwall）。
 
-> **full 档位全新刷机无需手动做**：`files/etc/AdGuardHome.yaml` 已把 AGH 端口烘焙为
-> `5335`，`files/etc/uci-defaults/99-dns-setup` 首启自动把 dnsmasq 上游指向
-> `127.0.0.1#5335` 并 noresolv。下面这套手动步骤只作「理解原理 / 在旧固件上手动搭」的参考。
-
-**手动场景（参考）—— AdGuard Home 网页界面 → 设置 → DNS 设置**
-
-- 端口改为 `5335`
-
-**或 SSH 执行：**
-
-```sh
-uci set adguardhome.@AdGuardHome[0].port='5335'
-uci commit adguardhome
-
-# dnsmasq 上游指向 AdGuard Home
-uci set dhcp.@dnsmasq[0].port='53'
-uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5335'
-uci set dhcp.@dnsmasq[0].noresolv='1'
-uci commit dhcp
-
-/etc/init.d/adguardhome restart
-/etc/init.d/dnsmasq restart
+```
+客户端 / 本机 → AdGuard Home:53（去广告 + rewrite + 缓存）
+                    → dnsmasq:1053（DHCP + .lan 本地名）
+                    → chinadns-ng:15353（passwall 管理，按名单分流）
+                         ├─ chnlist → 223.5.5.5 直连，IP 写 psw_chn 集合
+                         ├─ gfwlist → tcp://1.1.1.1 经 1041 走隧道，IP 写 psw_gfw 集合
+                         └─ 其余 → 两边竞速，按 IP 落默认规则
 ```
 
-这样 dnsmasq 只做本地解析转发，AdGuard Home 负责真正的过滤。
+**full 档位全新刷机无需手动做**：`files/etc/AdGuardHome.yaml` 已把 AGH 端口烘焙为 `53`、
+上游指向 `127.0.0.1:1053`；`files/etc/uci-defaults/99-dns-setup` 首启把 dnsmasq 改监听
+`1053`；passwall 自己在 chinadns-ng 模式下把 dnsmasq 上游注入为 `127.0.0.1#15353`。
+三个服务起来后端到端就位，无需手动配置。
 
-> 注：full 档位里 dnsmasq 已被替换成 **dnsmasq-full（ipset 版）**，这是 ssr+ 透明代理必需的，  
-> 不要改回精简版 dnsmasq，否则 ssr+ 的国内/国外分流会失效。
+**这套分工的要点**（与旧方案的本质区别）：
 
----
+- **AGH 只做它擅长的**：广告过滤、rewrite、缓存。不再继承 mosdns 的 DNS 特技
+  （AGH 上游不支持 socks5，也没有 mosdns 那种按查询 2.5 秒超时的兜底语义，搬不过来也不必搬）。
+- **分流交给 chinadns-ng**：它按 passwall 的 chnlist/gfwlist 分流，并把结果 IP **写进
+  nft 集合**（`psw_chn`/`psw_gfw`），透明代理据此决定走不走隧道——这是 mosdns 做不到的
+  （mosdns 只决定解析出什么 IP，不写集合）。
+- **dnsmasq 留在链路里**：继续管 DHCP 和 `.lan`/主机名解析，监听 1053，不占 53。
 
-## 八、ssr+ 协议矩阵（mipsel 实测可用性）
+> 注：full 档位用 **dnsmasq-full**（含 nftset），chinadns-ng 要靠它写 nft 集合；不要改回精简版。
 
-MT7621 是 **mipsel** 架构，不少 Go/Rust 写的现代协议跑不了。逐个核对 `fw876/helloworld` 的 Makefile 后定稿。
+**两个必须避的坑**（改配置时）：
 
-**配置原则是稳妥优先**：默认只开主力协议（跟 LEDE 内置 ssr+ 的常规水平相当），  
-冷门的一律关掉——多一个组件就多一处出错的可能，用不上就是纯粹的负担。
-
-### 默认启用
-
-| 选项                                  | 组件包                                         | 覆盖                                                                          |
-| ----------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------- |
-| `INCLUDE_Xray`                      | `xray-core`                                 | VLESS / VMess / Trojan / Shadowsocks / Reality，含 XTLS、gRPC、WebSocket、HTTP/2 |
-| ~~`INCLUDE_Shadowsocks_Libev_Client`~~ | ~~`shadowsocks-libev-ss-local` `-ss-redir`~~ | ⛔ **dev 版已删除该选项；且该包在 25.12 上编译必挂，已从 config 移除**                                                                 |
-| `INCLUDE_ShadowsocksR_Libev_Client` | `shadowsocksr-libev-ssr-local` `-ssr-redir` | ShadowsocksR（Makefile 里默认就是 y）                                              |
-| `INCLUDE_ChinaDNS_NG`               | `chinadns-ng`                               | 国内外域名分流，ssr+ 的看家功能                                                          |
-| `CONFIG_PACKAGE_dns2socks`          | `dns2socks`                                 | dev 版删掉了 `INCLUDE_DNS2SOCKS` 开关，改为直接选包                                      |
-| `CONFIG_PACKAGE_ipt2socks`          | `ipt2socks`                                 | 同上，`INCLUDE_IPT2Socks` 开关已不存在；Xray 透明代理链路要用到                              |
-
-**实机 23.05 上**透明代理后端是 `Iptables_Transparent_Proxy`（ssr+ 的 ipset 分流方案，与防火墙后端
-是 firewall4 不冲突——它走 iptables 命令行 + ipset，fw4 管的是 nftables 那套规则表），  
-它会自动 select `dnsmasq-full(ipset)` + `ipset` + 若干 `iptables-mod-*`。
-
-⚠️ **迁到 25.12 后这套就用不了了**：dev 版给 `Iptables_Transparent_Proxy` 加了
-`depends on !PACKAGE_firewall4`，而 25.12 默认装 firewall4 ⇒ 写 Iptables 会被 defconfig
-**静默丢弃**，choice 自动落到 `Nftables_Transparent_Proxy`（nftables + nftset）。
-config 里已同步写上 nftables 后端与 `dnsmasq_full_nftset`，ipset 那三项只作安全网保留。
-详细对照见第十二章的迁移条目。
-
-⛔ **另注（2026-09-26 实测）**：`shadowsocks-libev-ss-local` / `-ss-redir` / `-ss-rules`
-这三行已从 `config-full.config` 删除，**不要加回**。它自 24.10 起被上游从 packages feed
-移除，只剩 helloworld 那份 git + 子模块的版本，而 25.12 的下载器不支持子模块 ⇒
-必然报 `Hash mismatch` 并让**整个 full 档编译失败**。SS 协议由 Xray 原生承载，本就不需要它。
-
-### 按需开启（默认全关）
-
-| 选项                                 | 组件包                  | 什么时候才需要                                              |
-| ---------------------------------- | -------------------- | ---------------------------------------------------- |
-| `INCLUDE_Trojan`                   | `trojan`             | Xray 已原生支持 Trojan，只有遇到「Xray 连不上但 trojan 客户端能连」的老节点才开 |
-| `INCLUDE_Shadowsocks_Simple_Obfs`  | `simple-obfs-client` | 老式 obfs 混淆，现已被 WebSocket+TLS 取代，仅老 SS 节点             |
-| `INCLUDE_Shadowsocks_V2ray_Plugin` | `v2ray-plugin`       | Xray 已原生支持 WebSocket，仅老版 SS 节点                       |
-| `INCLUDE_Hysteria`                 | `hysteria`           | Go 写的，mipsel 上约 3MB 且兼容风险最高。除非机场明确提供 Hysteria2 节点    |
-| `INCLUDE_Redsocks2`                | `redsocks2`          | 全局 TCP 转发，特殊场景才用                                     |
-| `INCLUDE_DNSPROXY`                 | `dnsproxy`           | 与 ChinaDNS-NG 功能重叠，二选一                               |
-
-要开的话，在 `config-full.config` 里把对应行取消注释，**同时把下面依赖包区的同名包也打开**（两处都在文件里，已用注释标好）。一次只开一个，出问题好定位。
-
-### 开不了，别动
-
-| 选项                    | 原因                                                    |
-| --------------------- | ----------------------------------------------------- |
-| `INCLUDE_Tuic_Client` | `depends on aarch64\|\|arm\|\|i386\|\|x86_64`         |
-| `INCLUDE_Shadow_TLS`  | `depends on aarch64\|\|arm\|\|x86_64`                 |
-| `INCLUDE_NaiveProxy`  | `depends on !(arc\|\|armeb\|\|mips\|\|mips64\|\|...)` |
-| `INCLUDE_Kcptun`      | 依赖 `kcptun-client`，但 helloworld 源里**根本没有这个包**，开了必挂    |
-| `INCLUDE_MosDNS`      | 这是 ssr+ **捆绑**的 MosDNS（会 bind 5335 与 AGH 抢端口），不开；分流用独立包 `mosdns`（见十二·五章），两者是不同东西     |
-
-### ssr+ 运维须知（2026-09-11 故障后固化）
-
-- **自动切换已关**（`enable_switch=0`，2026-09-15 确认）：ssr-switch 判定备用节点可用只验
-  TCP 端口可达、不验真实翻墙可用性，2026-09-11 曾自动切到"端口通、实际不通"的
-  SG烈焰节点致全网断 8 分钟。关掉后主节点故障需手动切。
-- **前端显示 ≠ 实际节点**：ssr-switch 切节点只重启服务、**不写回 UCI**，LuCI 下拉框
-  永远显示默认节点。查真实在跑的节点看 `/var/log/ssrplus.log` 里的 `Switch to` 行。
-- **翻墙断的 1 分钟判据**：先看 `ssrplus.log` 有无 switch 记录（有 = 节点/切换问题），
-  再对照 `health-flash.log` 的 `net=` 流量（流量高 + 失败 = 拥塞；流量低 + 失败 = 节点问题）。
-- **每天 02:00 订阅更新会重启 ssr+**，隧道中断数十秒，属固有行为；翻墙瞬断先想到这个。
-- 缓解项：AGH 已开**乐观缓存**（缓存中已有的域名过期也先应答），隧道被挤兑时
-  已知域名照常解析；新域名仍会失败，根治需给国外 DoH 独立出口（未实施）。
+1. `direct_dns` 必须显式写 `223.5.5.5:53`、`direct_dns_mode='udp'`：否则 chinadns-ng 的
+   直连 DNS 会读到 dnsmasq 上游形成「AGH→chinadns-ng→AGH」查询闭环。
+2. passwall 的 `dns_redirect` 必须保持 `0`：否则 nft 会把 `:53` 劫持到 11400 副本 dnsmasq，
+   绕过 AGH。
 
 ---
 
@@ -517,10 +445,9 @@ config 里已同步写上 nftables 后端与 `dnsmasq_full_nftset`，ipset 那�
 **minimal 和 full 的 factory.bin 都要盯着 32MB 限额。** full 首编 31.50MB，离上限只剩
 0.5MB 余量——将来往 full 档位加插件要留意，超了编译会直接在 check-size 挂掉。
 
-> mosdns 是 Go 程序，编译进 squashfs 约增 4-5MB，会让 full 的 factory.bin 逼近甚至
-> 超过 32MB 限额。**不过 full 档位不产出 factory.bin**（`diy-part2.sh` 已主动摘掉），
-> 只出 sysupgrade.bin（物理上限 121MB，很宽松），所以加 mosdns 对 full 无影响。
-> 受影响的是 **minimal**——它出 factory.bin，如果将来想往 minimal 也塞 mosdns 才需警惕。
+> 历史说明：mosdns 曾是 Go 程序、编译进 squashfs 约增 4-5MB。**不过 full 档位不产出
+> factory.bin**（`diy-part2.sh` 已主动摘掉），只出 sysupgrade.bin（物理上限 121MB，
+> 很宽松），所以体积无影响。2026-12 方案 B 后 mosdns 已移除，此段仅作体积决策的史实参考。
 
 万一 factory 超了，按这个顺序砍：
 
@@ -662,133 +589,6 @@ slmgr /ato
 
 ---
 
-## 十二·五、mosdns 分流器（full 档位）
-
-### 它解决什么问题
-
-本固件的 DNS 链是：`dnsmasq:53 → AdGuard Home:5335 → mosdns:5353 → 国内外分流`。
-
-- AGH 负责**广告过滤 + 缓存**（占 5335，dnsmasq 上游指它），查完转给 mosdns
-- mosdns 负责**按域名名单分流**：国内域名直连国内 DNS（3 家并行取最快），
-  国外域名在 socks5 隧道内用 DoH 查 8.8.8.8 / 1.1.1.1 防污染、失败才直连兜底
-
-为什么需要 mosdns 而不是让 AGH 直接分流：**AGH 的 upstream 不支持 socks5**，
-它没法把查询送进梯子；而「国外域名在隧道内解析」必须由会走 socks5 的 mosdns 补位。
-
-### 已烘焙，刷机即用
-
-mosdns 及其配置**已经烘焙进 full 固件**（`CONFIG_PACKAGE_mosdns=y`），全新刷机后
-自动运行，**无需任何手动配置**。仓库里就位的文件：
-
-| 文件 | 作用 |
-|---|---|
-| `files/etc/mosdns/config.yaml` | v5.3.3 plugins-only 原生格式，监听 5353，定义国内/国外两条分流路径（已用官方 v5.3.3 二进制实跑验证通过） |
-| `files/etc/mosdns/cn.txt` | 国内域名名单（约 11 万条，源自 felixonmars/dnsmasq-china-list，每行一个域名） |
-| `files/etc/AdGuardHome.yaml` | AGH 烘焙配置（schema 34 / AGH 0.107.78）：上游只有一行 `127.0.0.1:5353`（mosdns）、**1MB 缓存**（2026-09-25 由 4MB 降档，上下有 dnsmasq 8000 条 / mosdns 4096 条兜底）、**查询日志 6h**（2026-09-25 由 12h 缩短，稳态占用从 ~2.6MB 降到 ~1.3MB）、**安全搜索全关**、**开乐观缓存**（2026-09-15 起，隧道被挤兑时用过期缓存顶上，缓解国外 DNS 全断） |
-| `files/etc/uci-defaults/99-dns-setup` | 首启脚本：dnsmasq 转发 `127.0.0.1#5335` + noresolv、AGH 置 enabled、重启 dnsmasq |
-
-> 为什么不用 geosite.dat：**mosdns v5.3.3 已经移除了 `data_providers`/`servers`
-> 顶层键，也不支持 geosite.dat 二进制**（源码里没有 load_dat 插件、没有 v2ray/geosite
-> 相关代码）。所以国内名单改用纯文本列表 cn.txt，由 `domain_set` 插件加载——零额外
-> 数据包依赖，比 geosite.dat 更可控。
-
-### 分流逻辑（config.yaml 干了什么）
-
-`files/etc/mosdns/config.yaml` 的实际分流：
-
-- **国内域名**（命中 cn.txt）→ `forward_local`：3 家上游并行取最快 ——
-  `223.5.5.5`、`119.29.29.29`、`114.114.114.114`（全是 IP 形式的 UDP 直连）
-  > 2026-09-06 前这里还挂着阿里 DoH 与 DNSPod DoH 两条，因域名型上游会与本机
-  > DNS 链形成自举死锁而删除，详见《故障分析-DNS自举死锁-2026-09-06.md》
-- **国外域名**（未命中）→ 先走 `socks5 127.0.0.1:1080` 隧道，用 DoH 查
-  `https://8.8.8.8/dns-query` 与 `https://1.1.1.1/dns-query`（防污染）；
-  隧道不通时 `fallback` 兜底：`114.114.114.114` 优先、`1.1.1.1` 次选
-  （兜底是境外 UDP 直连，结果不可信，只当最后保险，保链路可用）
-- **兜底触发阈值** `threshold: 2500`（毫秒），为什么是这个数见下一节
-- **缓存**：mosdns 自带一层 cache（`size: 4096`），兜住 AGH 漏掉的查询
-
-> socks5 端口 `1080` 是 helloworld/ssr+ 的默认本地代理口，如你在 ssr+ 里改过就以界面为准。
-
-### 为什么国外上游必须是 DoH（2026-09-07 实测）
-
-上游写 `addr: 8.8.8.8`（不带前缀）= **UDP 查询**，走的是 socks5 的
-**UDP ASSOCIATE**：需要机场服务端把 UDP 从隧道里还原出去、再发给 8.8.8.8:53。
-实测所用机场（trojan+ws 与 trojan+gRPC 两种传输、共 76 个节点）**一律不转发
-UDP**，于是每个国外查询都卡满 5 秒超时，最后只能落到兜底、拿 114 的污染结果
-（真实表现：网页版 B 站加载海外资源时转圈很久才出来）。
-
-改成 `https://8.8.8.8/dns-query` 后走的是 443 = TCP，用 socks5 的 **CONNECT**，
-和浏览器流量完全同路，机场必然转发。实测 20+ 个全新国外域名全部拿到真实 IP，
-5 秒超时日志消失。
-
-两个配套要点：
-
-1. **上游只写 IP，不写域名。** `https://dns.google/dns-query` 这类域名型上游
-   需要先解析它自己的域名 → 回到本机 DNS 链 → 又是自举死锁。写成 IP 就无需解析，
-   所以**不用配 bootstrap**，`bootstrap` / `bootstrap_version` 参数在这里没有用武之地。
-2. **`threshold` 必须给到 2500ms**（原来是 500）。DoH 首次查询要建 TCP + TLS，
-   走隧道到境外实测约 2 秒（复用长连接后降到 0–1 秒）。500ms 时兜底（114 直连
-   30ms 就回）几乎必定抢先，把污染结果当成答案返回，等于主路白干。
-   代价：隧道真断了时，每个国外查询要等 2.5 秒才走兜底——仍快于 UDP 时代的 5 秒。
-
-> 换机场后即便新机场支持 UDP 转发，也**不建议改回 UDP 上游**：明文 UDP 查询本来
-> 就容易被污染，DoH 在隧道里加密出境是更彻底的做法。
-
-### 连接复用：enable_pipeline（2026-09-08 加）
-
-国外上游开了 `enable_pipeline: true` —— HTTP/2 多路复用，让多个查询挤在同一条
-连接上走，减少 TLS 握手次数。实测 8 次串行查询，开启后新建连接数由 4 条降到 2 条。
-意义在于：握手少了，撞上「3.3 秒超时」的机会就少了（约 4.3% 的国外查询会卡到
-3.3 秒，网页版 B 站转圈就是这么攒出来的）。
-
-**另外两个参数经实测与论证后决定不加，勿自作主张补上：**
-
-| 参数 | 为什么不加 |
-|---|---|
-| `idle_timeout: 10` | 初衷是「连接空着也占内存」，但这已被现场数据推翻（连接数降 62% 时 Xray 内存纹丝不动，说明内存不是连接数的函数）。而且 10 秒太短：查询间隔稍长连接就被关，下次要重新 TLS 握手（约 1 秒），**反而比复用慢得多**。默认 30 秒别动 |
-| `max_conns: 2` | 初衷是给连接数加硬顶防内存爆，同样基于已被推翻的假说；而 2 条在并发时会成为瓶颈。真要加也得设 4～8 |
-
-> 另注：`insecure` 这个参数在 upstream 层**不被接受**（会报 invalid keys），别加。
-
-### ssr+ 的 DNS 解析方式到底怎么选
-
-这是 AGH + mosdns + ssr+ 三者配合时最容易搞错的一步，单独说清。
-
-先记住一个原则：**ssr+ 的「DNS 解析方式」只决定「DNS 由谁解析」，跟数据面的
-国内外 IP 分流（防火墙 ssr-rules）是两条独立的线。** 本固件已经把 DNS 解析整条
-外包给了 AGH + mosdns，所以 ssr+ 这里**不需要再启动任何自己的 DNS 组件**。
-（对应字段 `pdnsd_enable` 默认值就是 0，即「本机 5335」，无需任何脚本干预。）
-
-在 ssr+ 界面「基本设置 → DNS 解析方式」下拉框里：
-
-| 选项（值） | 界面文字 | 做了什么 | 本固件该不该选 |
-|---|---|---|---|
-| **0** | 使用本机 5335 端口 DNS 服务 | 不启动任何进程，直接用 5335 上现成的服务（就是 AGH） | ✅ **选这个（默认）** |
-| 1 | 使用 DNS2TCP 查询 | 启动 dns2tcp/dns2socks 绑 5335 | ❌ 与 AGH 抢端口 |
-| 4 | 使用 MosDNS 查询 | 启动 ssr+ 自带的 mosdns 绑 5335 | ❌ 与 AGH 抢端口 |
-| 6 | 使用 ChinaDNS-NG 查询并缓存 | 启动 chinadns-ng 绑 5335 | ❌ 与 AGH 抢端口 |
-| 7 | 使用本机内置 DNS | xray 内核接管 5335 | ❌ 与 AGH 抢端口 |
-
-为什么 1/4/6/7 都不能选：它们都会让 ssr+ 自己去监听 5335 端口，而 5335 已经被
-AdGuard Home 占着（dnsmasq 的 `server=127.0.0.1#5335` 指的就是它）。一旦选了，
-端口冲突，ssr+ 大概率起不来——这正是之前排查过的「5335 被占导致 ssr+ 挂」的场景。
-
-**选 0 的完整含义**：ssr+ 的 DNS 进程全部关掉，DNS 交给
-`dnsmasq:53 → AGH:5335 → mosdns:5353` 这条外链。数据面的防火墙分流、出站代理、
-sniffing 跟这个下拉框无关，照常工作，翻墙不受影响。
-
-> 一句话：**DNS 解析方式选 0，其余全不选。** 这个下拉框的唯一作用就是"别让它
-> 碰 5335"，真正干活的是外面那条 AGH + mosdns 的链。
-
-### 关于 web 前端
-
-mosdns **没有 LuCI 网页前端**（官方 luci 源不收录 luci-app-mosdns），
-但它是「配置一次就长期不动」的后台组件——本次已把配置烘焙进固件，日常完全不需要碰。
-社区第三方有 luci-app-mosdns 面板，但那是配合它自家模板方案用的，
-跟自定义 YAML 不兼容，不值得为此引入第三方源。
-
----
-
 ## 十二·六、省内存与 AGH 治理：全部烘焙进固件（full 档位）
 
 这一批改动**全部做在固件里，不在实机上**。原因是一条容易踩错的规则：
@@ -806,18 +606,6 @@ OpenWrt 的 sysupgrade 保留配置是**白名单制**（`sbin/sysupgrade` 的
 ⇒ 烘进固件的 init 改动**每次升级自动就位**；反过来，在实机上改 `/etc/init.d/*`
 或删 `/etc/rc.d/S19*`，下次刷机就被固件版覆盖，等于白做。
 
-### 1. 关掉 ssr-rules 自动刷新守护进程（省约 2.2MB）
-
-落地在 `diy-part2.sh` 的同名段落，那里有完整取证。一句话：实测它的检测函数
-`check_nftables_status` 只查「`inet ss_spec` 这张表在不在」+「两个 chain 存不存在」，
-**查不到 9/22 真正出问题的那条透明重定向链**；唯一的动作 `force_update_persistence`
-又不重铺运行时规则 ⇒ 纯空转。加上 pidfile 缺陷（`$$` 在 `( ) &` 子壳里仍是父进程 PID，
-实机验证过）导致它只累积不替换 —— 实机跑着两份，多占 2.2MB。
-
-25.12 用 dev 版 ssr+，`USE_TABLES=nftables` 分支里 `ARG_A="-A"` 是硬编码
-（23.05 的 master 版是 iptables 分支里 `ARG_A=""`，结构不同），补丁只改那个赋值，
-保留紧随其后的 nft 持久化规则恢复逻辑（那段与守护进程无关，要留着）。
-
 ### 2. 空壳覆盖官方 `adguardhome` 包的 init（`files/etc/init.d/adguardhome`）
 
 两个包各带一个启动脚本，名字只差大小写，极易混：
@@ -826,10 +614,10 @@ OpenWrt 的 sysupgrade 保留配置是**白名单制**（`sbin/sysupgrade` 的
 |---|---|---|
 | 来自 | 官方包 `adguardhome`（装二进制） | `luci-app-adguardhome`（装界面） |
 | 用哪份配置 | `/etc/adguardhome.yaml`（包自带、无人维护，`querylog.interval: 2160h` = **90 天**） | `/etc/AdGuardHome.yaml`（调好的那份） |
-| 实机状态 | 跳过 → 接口 up 后试一次 → `exit_code: 1` | **真正在跑**（PID 3880，占 5335 与 3000） |
+| 实机状态 | 跳过 → 接口 up 后试一次 → `exit_code: 1` | **真正在跑**（占 DNS 端口 53 与 3000） |
 
-风险只有一条：官方那份若先抢到 5335 端口，AGH 就会用**另一份配置**跑起来，90 天的
-querylog 会把 122MB 的 tmpfs 撑爆。
+风险只有一条：官方那份若先抢到 DNS 端口（方案 B 后是 53），AGH 就会用**另一份配置**
+跑起来，90 天的 querylog 会把 122MB 的 tmpfs 撑爆。
 
 改法是用空壳脚本覆盖它：`rc.common` 在脚本没有定义 `USE_PROCD` 时，
 `start()`/`stop()` 默认就是 `return 0` ⇒ 只写 `#!/bin/sh /etc/rc.common` + `START=19`，
@@ -960,10 +748,10 @@ GitHub 对公开仓库有「60 天无 repository activity 自动禁用定时任�
 
 | 内容 | 升级后 |
 |---|---|
-| 烘焙进固件的插件（ssr+、AdGuard Home、ZeroTier、vlmcsd 等） | ✅ 升级到新版本 |
-| LuCI 里的设置、无线密码、ssr+ 节点配置 | ✅ 保留 |
+| 烘焙进固件的插件（passwall、AdGuard Home、ZeroTier、vlmcsd 等） | ✅ 升级到新版本 |
+| LuCI 里的设置、无线密码、passwall 节点配置 | ✅ 保留 |
 | iStore / opkg 手动装的插件 | ❌ 清掉，需重装（2026-09 起固件已不带 iStore：官方源砍了 mipsel_24kc 架构 feed，iStore 在本机装不了任何插件，纯占体积） |
-| 烘焙配置（mosdns、ksmbd、lan masq 等）及 uci-defaults 已生效的定制 | ✅ 保留（烘焙 + conffiles 机制） |
+| 烘焙配置（ksmbd、lan masq 等）及 uci-defaults 已生效的定制 | ✅ 保留（烘焙 + conffiles 机制） |
 | **`/etc/AdGuardHome.yaml`** | ⚠️ **2026-09-18 实测不保留**（它不在 conffiles/keep.d 里）。已双保险堵住：①实机与烘焙 UCI 均设 `upprotect=/etc/AdGuardHome.yaml`（写进 keep.d，sysupgrade 保留）；②烘焙 yaml 本身重写为 AGH 能直接读取的形态。注意②经过两轮才修好：9/18 只修了 YAML 语法（`interval` 单位、补 `schema_version`），**9/24 才发现 AGH 仍读不了它**（字段类型不符 + 缺段），遂以 AGH 自己写出的配置为骨架整份重写，并经 `AdGuardHome --check-config` 验证 `exit=0`。详见变更记录 9/18 与 9/24 条目。9/18 之前刷机此文件会被清掉 |
 
 「长期必用烘焙、偶尔尝鲜走 opkg」分层策略的落点。
@@ -1021,11 +809,11 @@ GitHub 对公开仓库有「60 天无 repository activity 自动禁用定时任�
 | `io%` | **iowait，等 I/O 的时间占比** | 接近 0；高了说明卡在 I/O |
 | `Dproc` | D 状态（不可中断，通常卡 I/O）进程数 | **0** |
 | `xray.max` | Xray **单个进程**的最大 RSS（kB） | 空闲 17～20MB、看视频 40～44MB；**>50MB 且可用内存 <30MB 才触发自动重启** |
-| `xray.tot` | 两个 Xray 进程的 RSS 合计（kB） | 35MB 左右 |
-| `xray.fd` | 两个 Xray 进程打开的 fd 总数 | 30 上下，粗略反映连接数 |
-| `dohconn` | 本机到 8.8.8.8 / 1.1.1.1 的 443 连接数 | 0～2（空闲时 0） |
+| `xray.tot` | Xray 进程的 RSS 合计（kB） | 迁移 passwall 后单进程，与 `xray.max` 相同 |
+| `xray.fd` | Xray 进程打开的 fd 总数 | 几十～几百，每天 03:00 订阅重建后归零（周期性，非泄漏） |
+| `dohconn` | 本机到 8.8.8.8 / 1.1.1.1 的 443 连接数 | 0～2（空闲时 0）；方案 B 后 mosdns 移除，此项参考意义下降 |
 | `net` | br-lan 收发速率 KB/s（与上次采样求差） | 空闲个位数，看电影时能到几千 |
-| `top` | 占内存前三的进程 | AdGuardHome / mosdns / v2ray |
+| `top` | 占内存前三的进程 | AdGuardHome / chinadns-ng / xray（方案 B 后） |
 
 > v1.02 新增 `xray.*` / `dohconn` / `net` 三组字段。动机见下节。  
 > v1.06 新增 `shmem` / `tmpfs` 两个字段。动机见「十四·五」。  
@@ -1086,15 +874,20 @@ I/O 阻塞 → 全机 D 状态假死 31 分钟才自愈。
 所以 v1.02 加了不依赖根因的兜底：
 
 - 阈值：Xray **单进程** RSS > 50MB（51200 kB）
-- 动作：重启 `shadowsocksr`（翻墙断约 10 秒，国内网络不受影响）
+- 动作：重启 **`passwall`**（2026-12 迁移后；旧值是 `shadowsocksr`，翻墙断约 10 秒，国内网络不受影响）
 - 冷却：30 分钟内最多重启一次，防止重启风暴
 - 重启前会把 meminfo、RSS top10、DoH 连接数存进 `health-alert.log`
 
-**为什么按"单进程"而不是两个加起来**：Xray 有 TCP / UDP 两个进程，基线各 17～20MB
-（合计已经 35MB）。按合计判断，离 50MB 只剩 15MB 余量，会频繁误触发。
+**为什么按"单进程"**：ssr+ 时代 Xray 有 TCP / UDP 两个进程（合计约 35MB）；迁移
+passwall 后实机是**单 xray 进程**（comm=`xray`），按单进程判断的口径不变，阈值 50MB 保留。
 
 **为什么是 50MB**：全天最高见过 39.2MB（正常），崩溃时 69.8MB，50MB 卡在中间，
 既不会误伤，又明显早于崩溃水位。
+
+> **2026-12 迁移后现状**：进程识别已改为**固定 `PROXY_NAMES="xray"`**，不再从
+> `/var/etc/ssrplus/bin/` 动态发现、也不需要排除名单——passwall 的 xray 是单进程、
+> comm 固定为 `xray`，chinadns-ng 也不进候选集。下面 v1.03/v1.04 的自动发现与排除
+> 名单是 ssr+ 时代的历史记录，保留供理解脚本演变，实际代码以固定名单为准。
 
 **进程名是自动发现的，不要写死（v1.03 修正）**：ssr+ 把当前在用的内核软链到
 `/var/etc/ssrplus/bin/<名字>`，现在是 `bin/v2ray -> /usr/bin/xray`。内核记进程名
@@ -1165,7 +958,7 @@ naive 为 `naive`、hysteria 为 `hysteria`、tuic 为 `tuic-client`、ss/ssr �
 |---|---:|---|
 | `/tmp/adguardhome/data/querylog.json` | 6.0→6.4 MB | **持续增长 ← 元凶** |
 | `/tmp/adguardhome/data/filters/1.txt` | 4.26 MB | 每 24h 原地刷新，固定 |
-| `/tmp/dnsmasq.d/.../gfw_list.conf` | 1.92 MB | ssr+ 生成，固定 |
+| `/tmp/dnsmasq.d/.../gfw_list.conf` | 1.92 MB | ssr+ 生成，固定（09-10 史实；方案 B 后 chinadns-ng 直接读名单文件，不再生成此 conf） |
 | `/tmp/adguardhome/data/stats.db` | 0.26 MB | 固定 |
 
 外推：距下次周重启还有 6 天时，tmpfs 会到 ~42MB，可用内存从 52MB 掉到 **~23MB**
@@ -1241,10 +1034,10 @@ v1.06 补上按可用内存**单独**触发的一条：
 */5 * * * * /etc/health_sample.sh
 ```
 
-**不要直接烘焙 `/etc/crontabs/root`**：ssr+ 每次启动都会重写这个文件（它会 `sed -i '/ssrplus.log/d'`），  
+**不要直接烘焙 `/etc/crontabs/root`**：由 uci-defaults 在首启时追加所需行，  
 直接放文件会被覆盖掉。走 uci-defaults 开机追加才稳。
 
-同理，本脚本的 **cron 行和日志名都不能包含 `ssrplus.log` 字样**，否则会被 ssr+ 误删。
+这样既保留系统自带的 cron 项，也能稳定加上健康采样与订阅重建的行。
 
 ### 两个环境事实（影响判读）
 
@@ -1275,6 +1068,28 @@ v1.06 补上按可用内存**单独**触发的一条：
 ---
 
 ## 十六、变更记录
+
+> **说明**：以下 2026-09 各条是当时的排障史实，其中 ssr+ / helloworld / mosdns 的叙述
+> 均指**旧架构**。2026-12 起代理已迁移 passwall、DNS 改方案 B（AGH:53 → dnsmasq:1053
+> → chinadns-ng:15353），ssr+ 与 mosdns 已从固件移除。这些记录保留作排障经验，
+> 不代表当前配置；当前状态以第七、十四章为准。
+
+### 2026-12-20 · ssr+ 迁移 passwall + DNS 方案 B（当前架构）
+
+**代理**：ssr+（`luci-app-ssr-plus` + 3 个 shadowsocksr-libev 包 + helloworld feed）整体删除，
+换为官方 luci feed 的 `luci-app-passwall`（+ 中文包）；共用包（chinadns-ng / xray-core /
+dnsmasq-full / dns2socks 等）保留，只改注释口径。
+
+**DNS 链路**：旧的 `dnsmasq:53 → AGH:5335 → mosdns:5353` 改为方案 B
+`AGH:53 → dnsmasq:1053 → chinadns-ng:15353`。AGH 顶前台做过滤/rewrite/缓存；
+chinadns-ng 按 chnlist/gfwlist 分流并把 IP 写进 `psw_chn`/`psw_gfw` 集合；mosdns 及
+其配置（`files/etc/mosdns/`）删除。passwall 新增 `direct_dns_mode=udp`、
+`direct_dns=223.5.5.5:53`（防查询成环），`dns_redirect` 保持 0。
+
+**健康脚本**：`health_sample.sh` v1.07 进程识别改为固定 `PROXY_NAMES="xray"`、
+重启目标 `shadowsocksr` → `passwall`，删 ssr+ 专属排除名单；阈值逻辑不变。
+实测端到端验证：国内域名写 `psw_chn`、GFW 域名写 `psw_gfw`、rewrite 生效、
+隧道连通，方案 B 达标。
 
 ### 2026-09-25 · 迁移 openwrt-25.12 分支：helloworld 钉错分支的重大更正
 
