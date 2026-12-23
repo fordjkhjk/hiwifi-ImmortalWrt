@@ -22,9 +22,9 @@ else
     echo "!! [diy-part2] 未找到 $CFG，跳过 IP 兜底修改"
 fi
 
-# 默认主机名（ImmortalWrt 自带 default-settings 会再覆盖一次，uci-defaults 才是最终值）
-[ -f package/base-files/files/etc/config/system ] && \
-    sed -i "s/option hostname.*/option hostname 'HC5962'/" package/base-files/files/etc/config/system
+# 默认主机名：上游 25.12 已无 package/base-files/files/etc/config/system 这个文件，
+# 原来这里的 sed 从上游删除该文件起就是死代码（被 [ -f ] 跳过），2026-12-23 清理掉。
+# 主机名实际由 files/etc/uci-defaults/ 里设。
 
 # !! 关键: 从 GitHub 网页上传的文件默认没有可执行权限，
 #    uci-defaults / init.d 脚本不可执行 = 不会被运行 = 所有定制全部失效

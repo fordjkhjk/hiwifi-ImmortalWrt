@@ -7,20 +7,17 @@
 #   AGH 只在「文件 schema_version 落后」时才做迁移改写；改写产物一旦有结构
 #   瑕疵，AGH 就会在下次启动崩掉。9/18、9/24 两次事故都是这么来的。
 #
-#   本版对应 **AGH 0.107.78 / schema_version: 34**（ImmortalWrt openwrt-25.12）。
-#   骨架来源：把 0.107.46 那份丢给 0.107.78 的 --check-config，由它自己迁移
-#   （28→29→…→34）写出来的文件，再填回我们的取值。
-#   ⚠ 实测旧文件（schema 28）在 0.107.78 上会连做 6 次迁移并改写文件 —— 这正是
-#   9/18 事故的触发路径。所以必须预先升到 34，让 AGH 读到就认、不动它。
-#
-#   相比 0.107.46 那份（schema 28），0.107.78 的 schema：
-#     多了 dns.cache_enabled / cache_optimistic_answer_ttl / cache_optimistic_max_age
-#          filtering.safe_fs_patterns、http.doh.routes
-#          querylog.ignored_enabled、statistics.ignored_enabled
-#     少了 tls.allow_unencrypted_doh
+#   本版对应 **AGH 1.0.1 / schema_version: 35**（ImmortalWrt openwrt-25.12，2026-12-23 升）。
+#   骨架来源：0.107.46 那份先由 0.107.78 的 --check-config 迁到 34（28→29→…→34），
+#   再由 AGH 1.0.1 的 --check-config 迁到 35。34→35 实测只把 schema_version 加一
+#   （v35.go：只有带 --no-etc-hosts 才改 hostsfile_enabled / runtime_sources.hosts；
+#   本配置不带该标记，两值保持 true 不动；163 个键逐键比对无增无减）。
+#   ⚠ 实测旧文件（schema 28）在 0.107.78 上会连做 6 次迁移并改写文件；schema 34 交给
+#   1.0.1 也会被改写（实测 md5 变）。这正是 9/18 事故的触发路径。所以必须预先升到
+#   35，让 AGH 读到就认、不动它。
 #
 # 验证方式（最强证据 —— 不是「我看着对」，而是 AGH 自己认不认）：
-#   <AGH 0.107.78 本体> --check-config -c <本文件>
+#   <AGH 1.0.1 本体> --check-config -c <本文件> -w <临时目录>
 #   必须 exit=0，**且校验前后 md5 不变**（变了 = 触发了 schema 迁移 = 没改对）。
 #   官方 Release 有 AdGuardHome_windows_amd64.zip / AdGuardHome_linux_mipsle_softfloat.tar.gz，
 #   在 PC 上验即可（schema 只与版本有关、与架构无关）。
@@ -198,7 +195,8 @@ querylog:
 # 必须有，且须等于 AGH 本体的 schema 版本。缺了会触发迁移；值过旧同样触发。
 # 9/18 事故的两个死因之一。必须是顶层键、后面不能再跟缩进子键
 # （9/24 那次非法 YAML 就是把 ignored: [] 顶到了它下面）。
-schema_version: 34
+# 2026-12-23：34 → 35（对应 AGH 1.0.1，feed 2026-12-03 已从 0.107.78 升上来）
+schema_version: 35
 statistics:
   dir_path: ""
   enabled: true

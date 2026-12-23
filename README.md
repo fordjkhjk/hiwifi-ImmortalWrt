@@ -215,7 +215,7 @@ diy-part1.sh                            # feeds 兜底校验
 diy-part2.sh                            # 默认 IP 兜底 + 权限修复 + full 档位摘除 factory.bin
 files/etc/uci-defaults/zz-hc5962-custom # IP/网关/DNS/关 DHCP/lan zone masq/LuCI 检查更新按钮
 files/etc/uci-defaults/99-dns-setup    # 首启固化方案 B DNS 链：dnsmasq 监听 1053 + 启用 AGH（见第七、十二·六章）
-files/etc/AdGuardHome.yaml             # AGH 烘焙配置（端口 53、上游 127.0.0.1:1053、1MB 缓存、查询日志 6h、schema 34 / AGH 0.107.78）
+files/etc/AdGuardHome.yaml             # AGH 烘焙配置（端口 53、上游 127.0.0.1:1053、1MB 缓存、查询日志 6h、schema 35 / AGH 1.0.1）
 files/etc/init.d/adguardhome            # 空壳覆盖官方 adguardhome 包的 init（见第十二·六章）
 files/etc/init.d/agh-filters            # 开机把黑名单目录 bind mount 到闪存（见第十二·六章）
 files/lib/upgrade/keep.d/agh-filters    # 声明 /etc/AdGuardHome-filters 随 sysupgrade 保留
@@ -1073,6 +1073,32 @@ v1.06 补上按可用内存**单独**触发的一条：
 > 均指**旧架构**。2026-12 起代理已迁移 passwall、DNS 改方案 B（AGH:53 → dnsmasq:1053
 > → chinadns-ng:15353），ssr+ 与 mosdns 已从固件移除。这些记录保留作排障经验，
 > 不代表当前配置；当前状态以第七、十四章为准。
+
+### 2026-12-23 · 1 月 1 日编译前体检 + runner 切 ubuntu-24.04
+
+**背景**：季度编译（2027-01-01）前的上游依赖复核，四件事一起做掉。
+
+- **AGH 烘焙 yaml 升 schema 34 → 35**（对应 feed 已升的 AGH 1.0.1）：先拿官方 AGH 1.0.1
+  windows 版对 yaml 跑 `--check-config`，实测它会把 schema 34 文件**改写**（md5 由
+  `663d7600…` 变 `b50f75ec…`，即 9/18 事故同款触发路径），改写后逐键比对只有
+  `schema_version` 一个数字变化（163 键无增无减，v35.go 只在带 `--no-etc-hosts` 时才改
+  `dns.hostsfile_enabled` / `clients.runtime_sources.hosts`）。改 schema_version 到 35 后复验：
+  exit=0 且 md5 一字未变（`207cc8ef…`）。
+- **删 `diy-part1.sh` helloworld 兜底**：12-20 迁移时只删了 `feeds.conf.default` 那行，
+  兜底 `grep -q helloworld || echo src-git helloworld >>` 还在，会让 1/1 编译又把 ssr+ feed
+  拉一遍。删除后 feeds 只剩 4 个官方源。
+- **删 `diy-part2.sh` hostname 死代码**：上游 25.12 早无 `package/base-files/files/etc/config/system`，
+  那段 sed 一直被 `[ -f ]` 跳过。主机名以 uci-defaults 为最终值。
+- **workflow：`runs-on: ubuntu-22.04` → `ubuntu-24.04`**（22.04 托管镜像 2027-04-17 下线）。
+  24.04 适配三处：① apt 源改 deb822，`/etc/apt/sources.list.d/ubuntu.sources`，故把
+  `rm -rf sources.list.d/*` 改为只删非 `ubuntu.sources` 的文件；② 包名：删 `python2.7`、
+  `libncurses5-dev`+`libncursesw5-dev`→`libncurses-dev`、`mkisofs`→`genisoimage`
+  （Launchpad 查证 24.04 无前四者）；③ 首轮需用 workflow_dispatch 实跑验证。
+
+**同日只读复核**：4 个 feed 源 `openwrt-25.12` 分支均在（主源码 `8801380b`、packages `8d87bed9`、
+luci `f3a8385c`、routing `bfe1c696`、telephony `c58ec5a6`）；passwall `26.12.13-1` 配
+xray-core `26.11.9-2`，配对正常。**未加** sing-box / geoview / hysteria（mipsel 默认不选，
+当前节点全为 Xray trojan/vless/vmess，机场订阅里无 hysteria2 节点）。
 
 ### 2026-12-20 · ssr+ 迁移 passwall + DNS 方案 B（当前架构）
 
