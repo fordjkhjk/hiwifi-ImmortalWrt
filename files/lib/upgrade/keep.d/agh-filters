@@ -1,7 +1,9 @@
 # AdGuard Home 的过滤器（黑名单）目录。
 #
-# 见 /etc/init.d/agh-filters —— 开机时它把 /etc/AdGuardHome-filters
-# bind mount 到 /var/adguardhome/data/filters，让黑名单存闪存而不是 tmpfs。
+# 见 /etc/init.d/agh-filters —— 开机时它把 /var/adguardhome/data/filters
+# 做成指向 /etc/AdGuardHome-filters 的符号链接，让黑名单存闪存而不是 tmpfs。
+# （2026-12-23 由 bind mount 改为符号链接：bind mount 会钉住 overlayfs，
+#   导致 sysupgrade 删不掉 ubiblock 卷而失败并掉进 Breed。）
 #
 # 本文件声明该目录要随 sysupgrade 一起备份恢复，这样黑名单既能扛重启
 # 也能扛升级（代价：升级时的配置备份包多约 4.4MB）。

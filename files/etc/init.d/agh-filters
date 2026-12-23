@@ -2,6 +2,7 @@
 #
 # 把 AdGuard Home 的黑名单过滤器目录从 tmpfs 挪到闪存
 # 建立日期 2026-09-25
+# 改版日期 2026-12-23：bind mount → 符号链接（修 sysupgrade 失败）
 #
 # ---------------------------------------------------------------------------
 # 为什么做这件事：
@@ -23,7 +24,7 @@
 # ---------------------------------------------------------------------------
 # 怎么做：
 #   开机时先在闪存上建好 /etc/AdGuardHome-filters（在 /overlay 上），
-#   再把它 bind mount 到 /var/adguardhome/data/filters。
+#   再让 /var/adguardhome/data/filters 成为指向它的**符号链接**。
 #   之后 AGH 对 filters 的读写都落在闪存上：重启后直接用旧那份，只在
 #   filters_update_interval 到点时才覆盖更新。
 #
@@ -31,15 +32,33 @@
 #   永远只有一份约 4.4MB 的文件，不会越攒越多。
 #
 # ---------------------------------------------------------------------------
+# ★ 2026-12-23 重大修正：原来用的是 bind mount，它会让 sysupgrade 必挂！
+#
+#   现场（四轮插桩取证，2026-12-23）：
+#     stage2 切到 ramfs 后，/lib/upgrade/nand.sh 的 nand_remove_ubiblock
+#     要删掉 rootfs 卷，但报
+#       ubiblock: cannot remove block device / error 16 (Resource busy)
+#     当时 /proc/mounts 里唯一还挂着的东西就是
+#       overlayfs:/overlay /tmp/adguardhome/data/filters overlay ...
+#     也就是本脚本建的 bind mount（/var 是指向 /tmp 的符号链接，所以内核
+#     记录的挂载点是 /tmp/adguardhome/data/filters）。
+#     这条挂载钉住了 overlayfs ⇒ 其下层的 squashfs(/dev/ubiblock0_0) 一直
+#     被打开 ⇒ 卷删不掉 ⇒ prepare_ubi 失败 ⇒ 内核又已被先清零
+#     ⇒ reboot -f ⇒ 掉进 Breed。表现就是「网页点升级后设备失联」。
+#
+#   换成符号链接后没有任何挂载，也就没有东西能钉住 overlayfs。
+#   （已实测：AGH v0.107.78 经符号链接正常加载 208901 条规则、DNS 正常。）
+#
+# ---------------------------------------------------------------------------
 # 时序：
 #   本脚本 START=15，早于官方 adguardhome(S19) 与 LuCI AdGuardHome(S95)。
 #   两个 AGH init 的启动流程里对这个目录只做 `mkdir -p $workdir/data`
-#   （对已挂载的目录无害），不会清掉 filters —— 已对 luci-app-adguardhome
+#   （对已存在的目录无害），不会清掉 filters —— 已对 luci-app-adguardhome
 #   1.8-11 的完整 init 逐行核对过：唯一的 `rm -f -r $workdir/data/filters`
 #   在 backup() 里，而 backup() 依赖 UCI 的 backupfile 选项（实机为空），
 #   循环体空转，永不执行。
 #
-#   实机上 AGH 以 root 运行（/proc/PID/status Uid: 0），所以挂载后不存在
+#   实机上 AGH 以 root 运行（/proc/PID/status Uid: 0），所以不存在
 #   属主/权限问题。
 #
 # ---------------------------------------------------------------------------
@@ -63,16 +82,12 @@ FILTER_DIR=/var/adguardhome/data/filters
 FLASH_DIR=/etc/AdGuardHome-filters
 
 # ---------------------------------------------------------------------------
-# 是否已经挂着我们这一层
+# 是否还残留着旧版 bind mount（升级自旧固件时可能出现）
 #
-# ★ 2026-09-27 修：原来直接拿 $FILTER_DIR 去 grep /proc/mounts，
-#   但本机 /var 是指向 /tmp 的符号链接，内核对挂载点记录的是**解析后的真实
-#   路径** —— /proc/mounts 里写的是
-#       overlayfs:/overlay /tmp/adguardhome/data/filters overlay ...
-#   而不是 /var/adguardhome/data/filters，所以那个 grep 永远匹配不到。
-#   后果：每次 start（含开机 S15、以及任何 restart / 手工 start）都会在同一个
-#   挂载点上再叠一层 bind mount，越叠越多（实机 2026-09-27 现场见 2 层）。
-#   现在统一按解析后的真实路径比较。
+# 本机 /var 是指向 /tmp 的符号链接，内核对挂载点记录的是**解析后的真实
+# 路径** —— /proc/mounts 里写的是
+#     overlayfs:/overlay /tmp/adguardhome/data/filters overlay ...
+# 而不是 /var/adguardhome/data/filters，所以必须按真实路径比较。
 # ---------------------------------------------------------------------------
 mounted() {
 	local real
@@ -83,24 +98,42 @@ mounted() {
 
 start() {
 	# 闪存目录先建好（首次开机时它还不存在）
-	mkdir -p "$FLASH_DIR" "$FILTER_DIR"
+	mkdir -p "$FLASH_DIR"
+	# /var/adguardhome/data 在 tmpfs 上，开机时还不存在
+	mkdir -p "$(dirname "$FILTER_DIR")"
 
-	# 已经挂上了就别重复挂（restart / 手动 start 的场景）
-	if mounted; then
-		echo "agh-filters: $FILTER_DIR already bind-mounted, skip"
-		return 0
+	# 旧固件留下的 bind mount：先卸掉（否则它又会钉住 overlayfs）
+	while mounted; do
+		umount "$FILTER_DIR" 2>/dev/null || break
+	done
+
+	# 已经是指向闪存的符号链接 → 完事
+	if [ -L "$FILTER_DIR" ]; then
+		if [ "$(readlink "$FILTER_DIR")" = "$FLASH_DIR" ]; then
+			echo "agh-filters: $FILTER_DIR already symlinked to $FLASH_DIR, skip"
+			return 0
+		fi
+		rm -f "$FILTER_DIR"
+	elif [ -d "$FILTER_DIR" ]; then
+		# tmpfs 里 AGH 建的占位目录（正常应为空）
+		rmdir "$FILTER_DIR" 2>/dev/null || {
+			echo "agh-filters: $FILTER_DIR is a non-empty dir, skip (non-fatal)"
+			return 0
+		}
+	elif [ -e "$FILTER_DIR" ]; then
+		rm -f "$FILTER_DIR"
 	fi
 
-	if mount --bind "$FLASH_DIR" "$FILTER_DIR"; then
-		echo "agh-filters: bind-mounted $FLASH_DIR -> $FILTER_DIR (filters now live on flash)"
+	if ln -s "$FLASH_DIR" "$FILTER_DIR"; then
+		echo "agh-filters: symlinked $FILTER_DIR -> $FLASH_DIR (filters now live on flash)"
 	else
-		# 挂失败不是致命的：退回原来的 tmpfs 行为，AGH 照常运行
-		echo "agh-filters: bind mount FAILED, filters stay in tmpfs (non-fatal)"
+		# 失败不是致命的：退回原来的 tmpfs 行为，AGH 照常运行
+		echo "agh-filters: symlink FAILED, filters stay in tmpfs (non-fatal)"
 	fi
 }
 
 stop() {
-	# 只卸我们自己挂的那一层；万一历史版本叠了多层，这里一并卸干净
+	# 只卸可能残留的 bind mount；符号链接本身留着（删了 AGH 会重建空目录）
 	while mounted; do
 		umount "$FILTER_DIR" 2>/dev/null || break
 	done

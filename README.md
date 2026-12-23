@@ -217,7 +217,7 @@ files/etc/uci-defaults/zz-hc5962-custom # IP/网关/DNS/关 DHCP/lan zone masq/L
 files/etc/uci-defaults/99-dns-setup    # 首启固化方案 B DNS 链：dnsmasq 监听 1053 + 启用 AGH（见第七、十二·六章）
 files/etc/AdGuardHome.yaml             # AGH 烘焙配置（端口 53、上游 127.0.0.1:1053、1MB 缓存、查询日志 6h、schema 35 / AGH 1.0.1）
 files/etc/init.d/adguardhome            # 空壳覆盖官方 adguardhome 包的 init（见第十二·六章）
-files/etc/init.d/agh-filters            # 开机把黑名单目录 bind mount 到闪存（见第十二·六章）
+files/etc/init.d/agh-filters            # 开机把黑名单目录做成指向闪存的符号链接（见第十二·六章）
 files/lib/upgrade/keep.d/agh-filters    # 声明 /etc/AdGuardHome-filters 随 sysupgrade 保留
 files/etc/config/ksmbd                  # ksmbd 共享配置（U 盘挂到 /mnt/sda1 即自动访客可读写共享；同时绑 LAN+ZeroTier）
 files/etc/hotplug.d/net/60-ksmbd-zerotier  # ZT 网卡出现时重启 ksmbd（补绑 zt 接口，解决开机时序）
@@ -632,9 +632,14 @@ OpenWrt 的 sysupgrade 保留配置是**白名单制**（`sbin/sysupgrade` 的
 AGH 的数据目录 `/var/adguardhome/data/` 在 `/var` 上，而 `/var` 是 tmpfs ⇒ 数据全在内存里、
 重启即清。其中 `filters/1.txt`（4.16MB）是最大单项，AGH 启动时发现文件不在就立即重新下载。
 
-做法：开机时把 `/etc/AdGuardHome-filters` **bind mount** 到 `/var/adguardhome/data/filters`，
+做法：开机时把 `/var/adguardhome/data/filters` 做成指向 `/etc/AdGuardHome-filters` 的**符号链接**，
 AGH 直接加载闪存里那份、不再重下，这 4.16MB 也从内存里挪走；黑名单走常规更新时
-**覆盖同一个文件**、不会攒历史版本。配套 `files/lib/upgrade/keep.d/agh-filters`
+**覆盖同一个文件**、不会攒历史版本。
+
+> 2026-12-23 改：原来是 **bind mount**，它会让 sysupgrade 必挂（四轮插桩取证）——
+> 升级切到 ramfs 后这条挂载仍钉住 overlayfs ⇒ 下层 squashfs（`/dev/ubiblock0_0`）
+> 一直打开 ⇒ `ubiblock -r` 报 EBUSY ⇒ `prepare_ubi` 失败 ⇒ `reboot -f`，而内核此前
+> 已被先清零 ⇒ 掉进 Breed（网页点升级后设备失联）。符号链接不产生挂载，无此问题。配套 `files/lib/upgrade/keep.d/agh-filters`
 声明该目录随 sysupgrade 保留（代价：升级备份包多约 1MB）。
 
 > 为什么不用 LuCI 界面里那两个「备份 / 恢复」勾选框：那是**死代码**。
@@ -1074,6 +1079,25 @@ v1.06 补上按可用内存**单独**触发的一条：
 > → chinadns-ng:15353），ssr+ 与 mosdns 已从固件移除。这些记录保留作排障经验，
 > 不代表当前配置；当前状态以第七、十四章为准。
 
+### 2026-12-23 · 修 sysupgrade 必挂：`agh-filters` 由 bind mount 改符号链接
+
+**现象**：在 LuCI（自建 `hc5962-upgrade` 页与原生「备份与升级」页都一样）点升级后设备失联，
+掉进 Breed 恢复控制台；flash 现场永远是「kernel 首块被清零 + UBI 卷完好」。
+
+**根因（四轮插桩取证）**：`/lib/upgrade/nand.sh` 的 `nand_remove_ubiblock` 删 rootfs 卷时
+报 `ubiblock: error 16 (Resource busy)` ⇒ `prepare_ubi` 失败 ⇒ `nand_do_upgrade_failed`
+⇒ `reboot -f`，而内核在第一步就已被 `dd zeros | mtd write` 清零 ⇒ 掉 Breed。
+失败瞬间 `/proc/mounts` 里唯一还挂着的旧根相关条目就是
+`overlayfs:/overlay /tmp/adguardhome/data/filters overlay ...`——本脚本的 bind mount
+（`/var` 是指向 `/tmp` 的符号链接，所以内核记录的是 `/tmp/...` 路径）。
+它钉住 overlayfs ⇒ 下层 squashfs(`/dev/ubiblock0_0`) 一直打开 ⇒ 卷删不掉。
+与内存、镜像、入口页面均无关（avail 60MB 那次照样失败；`sysupgrade -T` 每次 rc=0）。
+
+**修法**：`files/etc/init.d/agh-filters` 不再 `mount --bind`，改为
+`ln -s /etc/AdGuardHome-filters /var/adguardhome/data/filters`；仍保留「卸掉历史遗留
+bind mount」的兜底（升级自旧固件时）。实测 AGH v0.107.78 经符号链接正常加载 208901 条
+规则、DNS 与 WebUI 均正常。`files/lib/upgrade/keep.d/agh-filters` 与 README 对应段落同步。
+
 ### 2026-12-23 · 1 月 1 日编译前体检 + runner 切 ubuntu-24.04
 
 **背景**：季度编译（2027-01-01）前的上游依赖复核，四件事一起做掉。
@@ -1179,7 +1203,7 @@ chinadns-ng 按 chnlist/gfwlist 分流并把 IP 写进 `psw_chn`/`psw_gfw` 集�
 |---|---|---|
 | 关 ssr-rules 自动刷新守护进程（≈2.2MB） | `diy-part2.sh` | sed 改 dev 版 `USE_TABLES=nftables` 分支里的 `ARG_A="-A"`；未命中打 `::warning::` 而**不** fail（失效只多占 2.2MB，不值得让季度编译挂掉）|
 | 停用官方 `adguardhome` 包的 init（S19） | `files/etc/init.d/adguardhome` | 空壳覆盖。`rc.common` 在无 `USE_PROCD` 时 `start()` 默认 `return 0` ⇒ 不注册服务、不抢 5335 端口 |
-| 黑名单目录挂闪存（≈4.2MB） | `files/etc/init.d/agh-filters` + `files/lib/upgrade/keep.d/agh-filters` | 开机 bind mount `/etc/AdGuardHome-filters` → `/var/adguardhome/data/filters`；挂载失败返回 0 不阻断开机 |
+| 黑名单目录挂闪存（≈4.2MB） | `files/etc/init.d/agh-filters` + `files/lib/upgrade/keep.d/agh-filters` | 开机把 `/var/adguardhome/data/filters` 做成指向 `/etc/AdGuardHome-filters` 的符号链接（2026-12-23 由 bind mount 改来，原方案会让 sysupgrade 因 EBUSY 失败）；失败返回 0 不阻断开机 |
 
 顺带在 `diy-part2.sh` 里补了 `chmod +x files/etc/init.d/*` —— 从 GitHub 网页上传的文件没有可执行位，漏了这一步烘焙的 init 根本不会跑。
 
