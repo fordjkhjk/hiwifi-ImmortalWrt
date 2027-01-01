@@ -17,6 +17,13 @@
  *       按日志 [1/6]~[6/6] 标记点亮；下载与刷入阶段按耗时估算进度，
  *       校验阶段（MIPS 上慢、无输出）用滑动动画 + "页面不动是正常的"提示。
  *       9/18 实测教训：sha256 几十秒无输出被误判为卡死。
+ * v5（2027-01-01）本页面逻辑未变，版本号对应后端 fw-upgrade 的改造：
+ *       下载前 drop_caches、curl 续传 + GitHub 直连失败自动走 1080 代理、
+ *       全部校验通过后一次性停掉业务服务再 sysupgrade。
+ * v6（2027-01-01）页面逻辑仍不变，版本号对应后端 fw-upgrade「闪存暂存」版：
+ *       固件下到闪存（U 盘/overlay，兜底 /tmp）不占内存；[4/6] 改用
+ *       validate_firmware_image（不拷进 /tmp）；[6/6] 不 exec、失败会拉起服务。
+ *       日志标记仍是 [1/6]~[6/6]，三步映射不变。
  */
 
 const checkRpc = rpc.declare({ object: 'hc5962-upgrade', method: 'check' });
@@ -338,7 +345,7 @@ return view.extend({
 		return E('div', { class: 'cbi-map' }, [
 			E('h2', '固件升级'),
 			E('p', { class: 'cbi-map-descr' },
-				'检查 GitHub 仓库是否有新版本固件，并在线刷入。升级前请确认路由器供电稳定；整个过程约 3-5 分钟。（升级工具 v4 · 2026-09-21）'),
+				'检查 GitHub 仓库是否有新版本固件，并在线刷入。升级前请确认路由器供电稳定；整个页面约 8-10 分钟（校验与预检最耗时）。（升级工具 v6 · 2027-01-01）'),
 			self.statusCardHost,
 			E('div', { class: 'right', style: 'margin:8px 0' }, [
 				E('button', {

@@ -1,8 +1,20 @@
 #!/bin/sh
 # fw-upgrade — 从 GitHub 下载新固件并刷入（带安全闸门）
 #
-# 流程: 查询最新 Release → 下载 sysupgrade.bin 到 /tmp（内存盘）
-#       → sha256 校验 → sysupgrade -T 试刷校验 → 人工确认 → 正式刷入
+# 流程（v6 · 闪存暂存版）:
+#   [1/6] 查最新 Release → 选暂存介质（U 盘 / overlay / 兜底 /tmp）
+#   [2/6] 下载 sysupgrade.bin 到闪存（服务全开：DNS、代理照常，镜像不占内存）
+#   [3/6] 校验大小 + sha256 → sync 落盘
+#   [4/6] validate_firmware_image 预检（不拷进 /tmp，内存零占用）
+#   [5/6] 人工确认 → 一次性停后台服务释放内存（此时才停，此后不再需要网络）
+#   [6/6] sysupgrade 刷入：它自己 cp 镜像到 /tmp（此时内存 ~200MB）→ 备份配置 → 重启
+#
+# 为什么这么做:
+#   固件 ~35MB 若直接下到 /tmp(tmpfs) 会吃掉 248MB 内存的一大块——
+#   2026-12-31 曾把可用内存耗到 3.9MB、curl 卡 D 状态、SSH 全断；
+#   2027-01-01 上午虽成功，过程中可用内存最低也只剩 9MB，网页还因 rpcd 忙误报失败。
+#   v6 把"下载"移到闪存（不占内存），把唯一那次拷进 /tmp 安排到停服之后
+#   （此时可用内存 ~200MB），全程不再有低内存窗口。
 #
 # 用法:
 #   fw-upgrade           正常升级（保留现有配置）——交互式，最后需输入 y
@@ -10,24 +22,64 @@
 #   fw-upgrade -n        不保留配置，全部恢复默认（慎用）
 #   fw-upgrade -y -n     跳过确认且不保留配置（组合）
 #
+# 变更记录:
+#   2027-01-01  v6（闪存暂存版）:
+#     1) 固件不再落 /tmp：优先写 U 盘 /mnt/sda1（→sda2/sda3），退 /overlay，
+#        再退 /tmp（打印警告）。路径 <介质>/.fw-upgrade/<TAG>-sysupgrade.bin，
+#        未下完用 .part 后缀，下完核对字节数再 mv
+#     2) [4/6] 由 sysupgrade -T 换成 /usr/libexec/validate_firmware_image：
+#        前者会先把 36MB 拷进 /tmp，把本方案的好处抵消一大半
+#     3) [6/6] 去掉 exec：sysupgrade 提前返回（刷写失败）时把停掉的服务重新 start
+#   2027-01-01  v5:
+#     1) 下载前 drop_caches 丢页缓存腾内存（不碰任何进程内存 / tmpfs）
+#     2) 下载带断点续传(-C -) + 低速自动断开(--speed-limit) + 直连失败回退
+#        passwall 本地 SOCKS 代理(127.0.0.1:1080) 续传；下载后核对文件大小
+#     3) 校验（[4/6] sysupgrade -T）全部通过后、正式刷入前，停掉后台服务
+#        释放内存。旧版在 /tmp 写 36MB 曾把 248MB 内存耗尽、curl 卡死，
+#        导致网页看似失败（2027-01-01 中午实际发生）
+#     所有可能失败的检查都在停服之前：任何一步失败直接退出，环境原样不动
+#
 # 注意:
 #   * 刷机过程中会断网断电风险自负——确认路由器供电稳定再执行
 #   * 固件里烘焙的插件会升级；之前用 iStore/opkg 装的插件会被清掉
-#   * 全程约 3-5 分钟，路由器会自动重启，内网 IP 不变
+#   * 全程约 8-10 分钟（sha256 与预检最耗时），路由器会自动重启，内网 IP 不变
 #   * 仓库地址可在 /etc/hc5962-upgrade.conf 里覆盖（分享固件给别人时改）
+#   * 停掉的服务只在本次有效，刷完重启全部自动恢复
+#   * 闪存上残留的镜像（<介质>/.fw-upgrade/*.bin）下次升级开头会被清掉
 
 # 仓库地址可配置（默认作者仓库；分享固件给别人时改 /etc/hc5962-upgrade.conf）
 [ -f /etc/hc5962-upgrade.conf ] && . /etc/hc5962-upgrade.conf
 REPO="${REPO:-fordjkhjk/hiwifi-ImmortalWrt}"
 API="https://api.github.com/repos/$REPO/releases/latest"
 VER_FILE="/etc/hc5962-fw-version"
-DL_BIN="/tmp/fw-sysupgrade.bin"
 DL_SUM="/tmp/fw-sha256sums"
+VAL_BIN="/usr/libexec/validate_firmware_image"
+
+# 暂存介质（[1/6] 之后才确定，此处先声明）
+MEDIA=""
+MEDIA_AV=""
+DL_DIR=""
+DL_BIN=""
+DL_PART=""
+
+# 停服清单（按内存占用从大到小）。
+# 必须保留：network / dropbear / uhttpd / rpcd / ubus / firewall / wpad
+#   —— 网页进度轮询（uhttpd+rpcd+ubus）、SSH 救急、Wi-Fi 与防火墙要活着。
+# 注意：停 dnsmasq 会让局域网 DHCP 短暂暂停（升级本来就要断网重启）。
+# zerotier 按方案 §10.2 的建议跳过停服：停服后余量已 ~120MB，不缺这 8.5MB，
+#   免得正远程连着时被断线（要停就把它加回清单即可）。
+STOP_SVCS="AdGuardHome adguardhome passwall passwall_server xray ksmbd vlmcsd wsdd2 microsocks sysntpd cron dnsmasq"
 
 # ---- 工具检查 -------------------------------------------------------------
 for t in curl jq sha256sum sysupgrade; do
     command -v "$t" >/dev/null 2>&1 || { echo "错误: 缺少 $t。"; exit 1; }
 done
+[ -x "$VAL_BIN" ] || { echo "错误: 缺少 $VAL_BIN（无法预检镜像）。"; exit 1; }
+
+# 文件大小（字节）；文件不存在返回 0
+size_of() {
+    [ -f "$1" ] && wc -c < "$1" | tr -d ' ' || echo 0
+}
 
 # ---- 解析参数 -------------------------------------------------------------
 SYSSW_OPTS=""
@@ -42,7 +94,11 @@ done
 
 # ---- 查询最新版本 ---------------------------------------------------------
 echo "[1/6] 查询最新 Release ..."
-JSON="$(curl -sf --max-time 30 -H 'Accept: application/vnd.github+json' "$API")"
+JSON="$(curl -sf --max-time 30 --connect-timeout 10 -H 'Accept: application/vnd.github+json' "$API" 2>/dev/null)"
+if [ -z "$JSON" ]; then
+    echo "      直连 GitHub API 失败，改用 passwall 本地代理 (127.0.0.1:1080) 重试 ..."
+    JSON="$(curl -sf --max-time 60 --connect-timeout 10 --socks5-hostname 127.0.0.1:1080 -H 'Accept: application/vnd.github+json' "$API" 2>/dev/null)"
+fi
 [ -n "$JSON" ] || { echo "错误: 访问 GitHub API 失败。"; exit 1; }
 
 TAG="$(echo "$JSON" | jq -r '.tag_name')"
@@ -59,23 +115,118 @@ if [ "$TAG" = "$LOCAL" ]; then
     echo "      已经是最新版本。仍要重刷请继续（一般用于修复）。"
 fi
 
-# ---- 空间检查（/tmp 是内存盘，固件约 31MB） --------------------------------
-NEED=$(( BIN_SIZE / 1024 + 4096 ))   # 固件本体 + 4MB 余量
-AVAIL="$(df -k /tmp | awk 'NR==2 {print $4}')"
-if [ "$AVAIL" -lt "$NEED" ]; then
-    echo "错误: /tmp 空间不足（需要 $((NEED/1024))MB，现有 $((AVAIL/1024))MB）。"
-    echo "      内存盘空间随内存占用浮动，等几分钟或重启路由器后重试。"
+# ---- 选暂存介质（固件不落内存盘） -----------------------------------------
+# 优先级: /mnt/sda1 → /mnt/sda2 → /mnt/sda3 → /overlay → /tmp（兜底）
+# 条件: 存在、可写（真写一个探针文件）、可用空间 ≥ 48MB（镜像 35.5MB + 余量）
+pick_media() {
+    for d in /mnt/sda1 /mnt/sda2 /mnt/sda3 /overlay; do
+        [ -d "$d" ] || continue
+        ( : > "$d/.fw-probe.$$" ) 2>/dev/null || continue
+        rm -f "$d/.fw-probe.$$" 2>/dev/null
+        _av="$(df -kP "$d" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "$_av" in ''|*[!0-9]*) _av=0 ;; esac
+        if [ "$_av" -ge 49152 ]; then
+            MEDIA="$d"; MEDIA_AV="$_av"; return 0
+        fi
+    done
+    _av="$(df -kP /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+    case "$_av" in ''|*[!0-9]*) _av=0 ;; esac
+    if [ "$_av" -ge 49152 ]; then
+        MEDIA="/tmp"; MEDIA_AV="$_av"
+        echo "      警告: 闪存介质不可用或空间不足，退回 /tmp（内存盘，旧版行为）"
+        return 0
+    fi
+    return 1
+}
+
+if ! pick_media; then
+    echo "错误: 没有可用空间 ≥48MB 的暂存介质（U 盘 / overlay / /tmp 都不行）。"
+    echo "      等内存宽裕些或重启路由器后重试。"
     exit 1
 fi
 
+DL_DIR="$MEDIA/.fw-upgrade"
+mkdir -p "$DL_DIR" 2>/dev/null || { echo "错误: 无法创建下载目录 $DL_DIR"; exit 1; }
+
+DL_BIN="$DL_DIR/$TAG-sysupgrade.bin"
+DL_PART="$DL_BIN.part"
+echo "      暂存介质: $MEDIA（可用 $((MEDIA_AV/1024))MB）— 镜像不占内存，下载期间服务照常"
+echo "      暂存路径: $DL_BIN"
+
+# 清掉闪存上旧版本残留（保留当前 TAG 的镜像与 .part 以便续传/复用）
+for _dd in "$DL_DIR" /mnt/sda1/.fw-upgrade /mnt/sda2/.fw-upgrade /mnt/sda3/.fw-upgrade /overlay/.fw-upgrade /.fw-upgrade; do
+    [ -d "$_dd" ] || continue
+    for _f in "$_dd"/*; do
+        [ -f "$_f" ] || continue
+        case "$_f" in
+            "$DL_BIN"|"$DL_PART") ;;
+            *) rm -f "$_f" 2>/dev/null ;;
+        esac
+    done
+done
+
 # ---- 下载 -----------------------------------------------------------------
-echo "[2/6] 下载固件 ($BIN_NAME, $((BIN_SIZE/1048576))MB) ..."
-curl -sfL --max-time 600 -o "$DL_BIN" "$BIN_URL" || { echo "错误: 下载失败。"; exit 1; }
+echo "[2/6] 下载固件 ($BIN_NAME, $((BIN_SIZE/1048576))MB) → $MEDIA ..."
+
+# 丢可回收缓存：只清 page cache 与 dentry/inode，不碰进程内存、不碰 tmpfs。
+# v6 下镜像已不落 tmpfs，这步已非必需，但零成本留着无害（缓存会自动重建）。
+sync
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+
+# 下载尝试：-C - 断点续传；--speed-limit 2KB/s 持续 60 秒即断开重试，
+# 避免像旧版那样在弱链路上无限挂着；最多 3 轮。
+dl_try() {
+    _label="$1"; shift
+    _n=0
+    while [ "$_n" -lt 3 ]; do
+        _n=$(( _n + 1 ))
+        # 已完整就不再发请求（避免 -C - 对已完成文件发 Range 被 416 拒绝）
+        if [ -n "$BIN_SIZE" ] && [ "$BIN_SIZE" != "null" ] && [ "$(size_of "$DL_PART")" = "$BIN_SIZE" ]; then
+            return 0
+        fi
+        if curl -fL -C - --connect-timeout 15 --max-time 600 \
+                --speed-limit 2048 --speed-time 60 "$@" \
+                -o "$DL_PART" "$BIN_URL"; then
+            return 0
+        fi
+        echo "      ${_label}第 ${_n} 次中断（已下 $(size_of "$DL_PART") 字节），3 秒后接着下 ..."
+        sleep 3
+    done
+    return 1
+}
+
+if [ -n "$BIN_SIZE" ] && [ "$BIN_SIZE" != "null" ] \
+   && [ "$(size_of "$DL_BIN")" = "$BIN_SIZE" ] && [ ! -s "$DL_PART" ]; then
+    echo "      已有同版本完整镜像，跳过下载（仍会重新校验 sha256）"
+else
+    if ! dl_try "直连"; then
+        echo "      直连下载失败，改用 passwall 本地代理 (127.0.0.1:1080) 续传 ..."
+        if ! dl_try "代理" --socks5-hostname 127.0.0.1:1080; then
+            echo "错误: 下载失败（直连与本地代理均未成功）。路由器未被改动，可稍后重试。"
+            echo "      已下部分保留在 $DL_PART，下次 -C - 续传。"
+            exit 1
+        fi
+    fi
+
+    ACT_SIZE="$(size_of "$DL_PART")"
+    if [ -n "$BIN_SIZE" ] && [ "$BIN_SIZE" != "null" ] && [ "$ACT_SIZE" != "$BIN_SIZE" ]; then
+        echo "错误: 下载文件大小不符（期望 $BIN_SIZE 字节，实际 $ACT_SIZE 字节）。"
+        echo "      文件保留在 $DL_PART，可手动核对。请勿刷入。"
+        exit 1
+    fi
+    mv -f "$DL_PART" "$DL_BIN" || {
+        echo "错误: 无法把 $DL_PART 重命名为 $DL_BIN。"
+        exit 1
+    }
+fi
+echo "      下载完成（$(size_of "$DL_BIN") 字节）→ $DL_BIN"
 
 # ---- 校验 sha256 ----------------------------------------------------------
 echo "[3/6] 校验完整性 (sha256) ..."
 if [ -n "$SUM_URL" ]; then
-    curl -sfL --max-time 60 -o "$DL_SUM" "$SUM_URL" || true
+    curl -sfL --max-time 60 --connect-timeout 10 -o "$DL_SUM" "$SUM_URL" 2>/dev/null \
+      || curl -sfL --max-time 60 --connect-timeout 10 --socks5-hostname 127.0.0.1:1080 -o "$DL_SUM" "$SUM_URL" 2>/dev/null \
+      || true
 fi
 if [ -s "$DL_SUM" ]; then
     EXPECT="$(awk -v f="$BIN_NAME" '$2 == f {print $1}' "$DL_SUM")"
@@ -93,12 +244,24 @@ if [ -z "$EXPECT" ] || [ "$EXPECT" != "$ACTUAL" ]; then
 fi
 echo "      校验通过 ✅"
 
-# ---- 试刷校验 -------------------------------------------------------------
-echo "[4/6] sysupgrade -T 验证镜像（不刷入）..."
-if ! sysupgrade -T "$DL_BIN"; then
-    echo "错误: 镜像验证失败，镜像与本机不匹配。请勿刷入。"
-    exit 1
-fi
+# 闪存（尤其 exfat）写完要等落盘：实测 36MB 的 sync 约 13 秒，不能省
+sync
+
+# ---- 预检镜像（不拷入 /tmp） ----------------------------------------------
+# 不用 sysupgrade -T：它会先把镜像 cp 到 /tmp/sysupgrade.img（36MB 进 tmpfs），
+# 等于把本方案的好处抵消一大半。这里直接用它的底层工具，只读闪存上的文件。
+echo "[4/6] 预检镜像（validate_firmware_image，不拷入 /tmp）..."
+VJSON="$("$VAL_BIN" "$DL_BIN" 2>/dev/null)"
+V_VALID="$(printf '%s' "$VJSON" | jq -r '.valid' 2>/dev/null)"
+V_FORCE="$(printf '%s' "$VJSON" | jq -r '.forceable' 2>/dev/null)"
+case "$V_VALID" in
+    true|1) ;;
+    *)
+        echo "错误: 镜像预检未通过（valid=${V_VALID:-?} forceable=${V_FORCE:-?}）。请勿刷入。"
+        echo "      $VJSON"
+        exit 1
+        ;;
+esac
 echo "      验证通过 ✅"
 
 # ---- 人工确认 -------------------------------------------------------------
@@ -116,6 +279,25 @@ else
     echo "      （-y 模式: 确认已由网页端完成）"
 fi
 
+# ---- 停后台服务释放内存（本次有效，重启后自动恢复） ----------------------
+# 到这一步所有会失败的检查都已通过，接下来只读本地文件并写 flash，不再需要网络。
+echo "      停后台服务释放内存 ..."
+for svc in $STOP_SVCS; do
+    [ -x "/etc/init.d/$svc" ] && /etc/init.d/"$svc" stop >/dev/null 2>&1
+done
+sync
+sleep 1
+
 # ---- 正式刷入 -------------------------------------------------------------
+# 不 exec：正常路径下 sysupgrade 会自己 reboot（不返回）；万一它提前失败返回，
+# 脚本还能把上面停掉的服务重新 start 回来，避免整机断网断 DNS 没人管。
 echo "[6/6] 开始刷入 ..."
-exec sysupgrade $SYSSW_OPTS "$DL_BIN"
+sysupgrade $SYSSW_OPTS "$DL_BIN"
+RC=$?
+echo ""
+echo "错误: sysupgrade 已返回（退出码 $RC），刷写未完成。正在重启被停掉的服务 ..."
+for svc in $STOP_SVCS; do
+    [ -x "/etc/init.d/$svc" ] && /etc/init.d/"$svc" start >/dev/null 2>&1
+done
+echo "      已尝试重启服务；若仍无网络/DNS，请手动 /etc/init.d/AdGuardHome start 或直接重启路由器。"
+exit 1
